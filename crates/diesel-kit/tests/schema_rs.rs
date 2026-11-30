@@ -1252,7 +1252,7 @@ fn columns_with_one_rust_name_are_an_error() {
                     columns.contains(&a.to_owned()) && columns.contains(&b.to_owned()),
                     "{columns:?}"
                 );
-                assert!(!reason.is_empty());
+                assert_ne!(reason, "");
             }
             other => panic!("{a:?}/{b:?}: {other:?}"),
         }
@@ -2784,7 +2784,7 @@ fn labels_that_map_to_no_identifier_are_invalid_names() {
         match err(&m) {
             SchemaRsError::InvalidName { kind, name, reason } => {
                 assert_eq!((kind, name.as_str()), ("enum variant", label));
-                assert!(!reason.is_empty());
+                assert_ne!(reason, "");
             }
             e => panic!("{label:?}: {e:?}"),
         }
@@ -2814,7 +2814,7 @@ fn type_names_that_map_to_no_ascii_identifier_are_invalid_names() {
                     reason,
                 }) => {
                     assert_eq!((kind, got.as_str()), ("type", name));
-                    assert!(!reason.is_empty());
+                    assert_ne!(reason, "");
                 }
                 other => panic!("{name:?}: {other:?}"),
             }
@@ -2959,7 +2959,7 @@ fn a_column_named_like_a_type_of_its_table_is_a_column_name_clash() {
         } => {
             assert_eq!(table, public("t"));
             assert!(columns.contains(&"Mood".to_owned()), "{columns:?}");
-            assert!(!reason.is_empty());
+            assert_ne!(reason, "");
         }
         e => panic!("{e:?}"),
     }
@@ -3035,7 +3035,7 @@ fn table_macro_names_are_column_name_clashes_with_fields() {
                 }) => {
                     assert_eq!(table, on("s", "t"));
                     assert_eq!(columns, vec![name.to_owned()]);
-                    assert!(!reason.is_empty());
+                    assert_ne!(reason, "");
                 }
                 other => panic!("{name}: {other:?}"),
             }
