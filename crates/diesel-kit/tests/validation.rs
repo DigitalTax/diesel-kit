@@ -94,7 +94,7 @@ fn schema_declared_twice() {
 fn declaring_public_is_rejected() {
     // Contract: `Model::schemas` holds "schemas other than `public`"; `CREATE SCHEMA public` fails ("already exists").
     known_failure("validate.public_schema_declared", || {
-        assert!(!errors(&Model::new().with_schema("public")).is_empty());
+        assert!(Model::new().with_schema("public").validate().is_err());
     });
 }
 
@@ -390,7 +390,7 @@ fn enum_labels_over_63_bytes_are_rejected() {
     // PostgreSQL: invalid enum label ... Labels must be 63 bytes or less.
     known_failure("validate.enum_label_over_63_bytes", || {
         let m = Model::new().with_enum(Enum::new(public("e"), ["é".repeat(32)]));
-        assert!(!errors(&m).is_empty());
+        assert!(m.validate().is_err());
     });
 }
 
@@ -399,7 +399,7 @@ fn identifiers_with_nul_are_rejected() {
     // PostgreSQL identifiers cannot contain a zero byte; no SQL text can carry one.
     known_failure("validate.nul_in_identifier", || {
         let m = one(table("t").column(Column::new("a\0b", SqlType::Text)));
-        assert!(!errors(&m).is_empty());
+        assert!(m.validate().is_err());
     });
 }
 
@@ -765,7 +765,7 @@ fn enum_default_must_be_one_of_the_labels() {
                 table("t")
                     .column(Column::new("s", SqlType::Enum(public("st"))).default_literal("bogus")),
             );
-        assert!(!errors(&m).is_empty());
+        assert!(m.validate().is_err());
     });
 }
 
@@ -774,7 +774,7 @@ fn literal_default_must_fit_the_column_type() {
     // PostgreSQL: invalid input syntax for type integer: "abc" (at CREATE TABLE).
     known_failure("validate.literal_default_wrong_type", || {
         let m = one(table("t").column(Column::new("n", SqlType::Integer).default_literal("abc")));
-        assert!(!errors(&m).is_empty());
+        assert!(m.validate().is_err());
     });
 }
 
@@ -793,7 +793,7 @@ fn impossible_sequences_are_rejected() {
     ];
     for (id, s) in cases {
         known_failure(&format!("validate.sequence.{id}"), || {
-            assert!(!errors(&Model::new().with_sequence(s)).is_empty());
+            assert!(Model::new().with_sequence(s).validate().is_err());
         });
     }
     expect_ok(

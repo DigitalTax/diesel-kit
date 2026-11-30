@@ -480,7 +480,7 @@ fn generated_garbage_never_panics_and_always_explains_itself() {
         assert_eq!(first, m.validate(), "#{i} is not deterministic");
         if let Err(errs) = first {
             rejected += 1;
-            assert!(!errs.is_empty());
+            assert_ne!(errs.len(), 0, "Err must carry at least one error");
             for e in errs {
                 assert!(
                     !e.message.trim().is_empty() && !e.location.trim().is_empty(),
