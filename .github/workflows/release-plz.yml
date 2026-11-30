@@ -1,0 +1,34 @@
+name: release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: release-plz
+  cancel-in-progress: false
+
+jobs:
+  # Opens or updates the release PR (versions + CHANGELOG from Conventional Commits). With the default GITHUB_TOKEN the
+  # PR does not trigger CI; set RELEASE_PLZ_TOKEN (GitHub App / fine-grained token) to get checks on it.
+  release-pr:
+    if: github.repository == 'DigitalTax/diesel-kit'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_PLZ_TOKEN || secrets.GITHUB_TOKEN }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: release-plz/action@v0.5
+        with:
+          command: release-pr
+        env:
+          GITHUB_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN || secrets.GITHUB_TOKEN }}
+
+  # The release job (tag, GitHub release, crates.io with trusted publishing) is added with the first release: crates.io
+  # trusted publishing can only be configured once the crate exists. See the release issue.

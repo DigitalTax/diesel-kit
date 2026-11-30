@@ -1,0 +1,8 @@
+name: Feature request
+description: A new capability or command
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes: { label: What should diesel-kit do?, description: "The problem and when it would be done." }
+    validations: { required: true }

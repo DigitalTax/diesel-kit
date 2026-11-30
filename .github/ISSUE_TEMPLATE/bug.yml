@@ -1,0 +1,11 @@
+name: Bug
+description: diesel-kit generated or applied the wrong thing
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes: { label: What happened, description: "Schema before/after, the command, the SQL it produced and what you expected." }
+    validations: { required: true }
+  - type: input
+    id: versions
+    attributes: { label: Versions, placeholder: "diesel-kit 0.1.0, PostgreSQL 16" }
