@@ -14,6 +14,37 @@ diesel-kit is a community tool by [DigitalTax](https://github.com/DigitalTax); i
 `generate` · `migrate` · `push` · `pull` · `import-drizzle` · `check` · `drop`, and Diesel's `schema.rs` generated from
 the schema. See [docs/design.md](docs/design.md).
 
+## Defining the schema
+
+The schema is written once, in Rust, with a declarative macro close to Drizzle's `pgTable`; it compiles into a plain
+data model (`diesel_kit::Model`) that the other commands consume. Errors point at the offending token.
+
+```rust
+let model = diesel_kit::schema! {
+    columns timestamps {
+        created_at: timestamptz(3).not_null().default_sql("now()"),
+        updated_at: timestamptz(3).not_null().default_sql("now()"),
+    }
+
+    table organizations {
+        id: uuid().primary_key().default_sql("gen_random_uuid()"),
+        name: text().not_null(),
+        ..timestamps,
+    }
+
+    table invoices {
+        id: uuid().primary_key().default_sql("gen_random_uuid()"),
+        organization_id: uuid().not_null().references(organizations.id).on_delete(cascade),
+        number: text(),
+        unique([organization_id, number]).nulls_not_distinct(),
+        index("invoices_open_idx", [organization_id]).where_sql("number IS NULL"),
+    }
+};
+model.validate().expect("valid schema");
+```
+
+See the crate documentation for the full syntax.
+
 ## License
 
 Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT) at your option.
