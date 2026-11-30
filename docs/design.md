@@ -25,7 +25,7 @@ owns the schema and its migrations. PostgreSQL first.
    snapshot and to Diesel's `schema.rs` without a database. Diesel's `table!` cannot be the source of truth: it has no
    defaults, indexes, checks or FK actions.
 2. **Snapshot format.** Our own, versioned. Importers for Drizzle's Postgres v7 format now and v8 when it is stable, so
-   we are not tied to a format that is changing.
+   we are not tied to a format that is changing. Specified in [`snapshot.md`](snapshot.md).
 3. **Diffing.** `generate` diffs snapshots (fast, deterministic, offline). `check` replays every migration into a scratch
    database and compares it with the schema, which also catches hand-written SQL the snapshots cannot see.
 4. **Renames.** `renamed_from = "old_name"` in the schema, visible and reviewable in the pull request. Interactive prompt
