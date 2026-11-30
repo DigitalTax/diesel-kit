@@ -35,6 +35,49 @@ owns the schema and its migrations. PostgreSQL first.
    files are verified; an advisory lock prevents two runners; one transaction per migration with a per-file opt-out for
    `CREATE INDEX CONCURRENTLY`.
 
+## Schema definition contract
+
+Minimum supported PostgreSQL: 15. Where PostgreSQL's behaviour differs between versions, the rule says which is used.
+
+- **Types.** The canonical spelling of a type (`SqlType`'s `Display`, used in snapshots and migrations) is what
+  PostgreSQL's `format_type()` prints: `character varying(n)`, `character(n)`, `numeric(p,s)` (`numeric(p,0)` without a
+  scale), `timestamp(3) without time zone`, `time with time zone`, `integer[]` (array dimensions are not part of a
+  type). Enum names are schema-qualified outside `public` and quoted only when PostgreSQL's `quote_identifier` would
+  quote them (uppercase, special characters, non-unreserved keywords; the union of PostgreSQL 15-17 keywords).
+- **Identifiers.** Names are kept exactly as written and generated SQL always quotes identifiers. Validation enforces
+  PostgreSQL's rules for every identifier, including enum labels and raw-object names: at most 63 **bytes**, no NUL
+  byte. `public` is never declared as a schema.
+- **Default names.** Unnamed primary keys, unique constraints and foreign keys get the names PostgreSQL gives them
+  (`ChooseRelationName` / `ChooseConstraintName` / `makeObjectName`): `t_pkey`, `t_a_b_key`, `t_a_b_fkey`, clipped to 63
+  bytes on a character boundary (the longer of table and columns first), and numbered (`_key1`, `_fkey1`) when the name
+  is taken by another object of the same table. The name is chosen when the key is added to its `Table`. `validate()`
+  never rejects a schema because of the length of a default name.
+- **Primary keys.** The `schema!` macro makes the columns of a table-level `primary_key([...])` `NOT NULL`, as PostgreSQL
+  does. A model built by hand must say `not_null()` itself; `validate()` reports the column otherwise
+  (`NullablePrimaryKey`).
+- **Validation** rejects what PostgreSQL rejects: constraint names shared inside a table (checks, foreign keys, primary
+  and unique keys), enum defaults that are not labels, literal defaults the column type cannot read, foreign keys between
+  incompatible types (PostgreSQL's btree operator families and implicit casts, for the built-in types; `custom` types are
+  never rejected), impossible sequences, more than 1600 columns in a table, more than 32 columns in an index (with
+  `INCLUDE`), unique constraint or foreign key, and `renamed_from` pointing at a name another table, enum or sequence
+  of the schema uses, or shared by two items.
+- **Macro.** Items of one `schema!` can come in any order, including `schema billing;` after its first use. The macro
+  reports every semantic error it finds, but a *syntax* error stops at the first one (`syn` stops parsing), so it can
+  hide the errors that follow it; fix it and the rest appear.
+- **Size.** The expansion is a sequence of statements, one function per table, not one chained expression, so rustc's
+  time and memory grow linearly with the schema and building the model uses constant stack. A 230-table schema with
+  60 columns per table compiles in 2 s in debug (14 s in release), 500 x 60 in 4 s (30 s), and builds on a 2 MiB
+  thread. `validate()` is linear in the size of the model.
+
+### Known differences from PostgreSQL
+
+- A sequence with `min_value` equal to `max_value` is accepted; PostgreSQL requires `MINVALUE < MAXVALUE`.
+- `numeric(p, s)` with `s > p` is rejected; PostgreSQL 15 and later accept it (and a negative scale, which the model
+  cannot express).
+- Default names are made unique among the objects of their own table only; a table, sequence or index of another
+  table that already has the name PostgreSQL would pick is reported as `DuplicateName` instead of being numbered.
+- Keyword quoting uses the union of PostgreSQL 15-17 keywords (`json` is quoted although 15 does not quote it).
+
 ## Safety
 
 Dangerous changes (adding `NOT NULL` without a default, drops, type changes that rewrite a table, locking index builds)

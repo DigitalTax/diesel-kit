@@ -74,8 +74,24 @@
 //! `sql("expr")` for expressions.
 //!
 //! Unnamed primary keys, unique constraints and foreign keys get PostgreSQL's default names (`t_pkey`, `t_a_b_key`,
-//! `t_a_fkey`). Indexes and checks are always named. A model is defined in **one** `schema!` invocation, so that
-//! foreign keys can be checked at compile time.
+//! `t_a_fkey`), clipped to 63 bytes and numbered on collision exactly as PostgreSQL does. Indexes and checks are always
+//! named. A table-level `primary_key([..])` makes its columns `NOT NULL`, as PostgreSQL does (a model built by hand
+//! must do it itself). A model is defined in **one** `schema!` invocation, so that foreign keys can be checked at
+//! compile time; its items can come in any order.
+//!
+//! # Contract
+//!
+//! - Types print as PostgreSQL's `format_type()` does (`character varying(32)`, `numeric(10,2)`,
+//!   `timestamp(3) without time zone`); see [`model::SqlType`]. The minimum supported PostgreSQL is 15.
+//! - Names are kept as written and validated like PostgreSQL does: at most 63 **bytes** (enum labels and raw-object
+//!   names included), no NUL byte; generated SQL always quotes identifiers.
+//! - [`Model::validate`] rejects what PostgreSQL rejects: shared constraint names within a table, invalid enum or
+//!   literal defaults, foreign keys between incompatible types, impossible sequences, more than 1600 columns, more than
+//!   32 index columns, `public` declared as a schema, and `renamed_from` pointing at a name another item uses. The
+//!   known differences are listed in `docs/design.md`.
+//! - A syntax error in `schema!` is reported alone (`syn` stops parsing at the first one), so it can hide other errors.
+//! - The macro expands to one function per table, so large schemas (hundreds of tables, ~90 columns) compile in time
+//!   linear in their size and build the model without deep stack use.
 
 #![forbid(unsafe_code)]
 
@@ -83,6 +99,7 @@
 extern crate self as diesel_kit;
 
 pub mod model;
+mod pgname;
 mod validate;
 
 pub use diesel_kit_macros::schema;
