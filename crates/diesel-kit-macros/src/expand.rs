@@ -857,8 +857,18 @@ impl Cx {
         };
         let args = self.call(seg, min, max)?;
         let mut numbers = Vec::new();
-        for arg in args.iter().filter(|_| name != "custom") {
-            numbers.push(self.small(arg, "a type parameter")?);
+        let mut scale = None;
+        for (i, arg) in args.iter().enumerate().filter(|_| name != "custom") {
+            if i == 1 && matches!(name, "numeric" | "decimal") {
+                let n = self.integer(arg)?;
+                let Ok(n) = i32::try_from(n) else {
+                    self.error(arg.span(), "the scale must be a 32-bit integer");
+                    return None;
+                };
+                scale = Some(n);
+            } else {
+                numbers.push(self.small(arg, "a type parameter")?);
+            }
         }
         let opt = |i: usize| {
             numbers
@@ -870,7 +880,10 @@ impl Cx {
             "integer" | "int" | "int4" => simple("Integer"),
             "bigint" | "int8" => simple("BigInt"),
             "numeric" | "decimal" => {
-                let (p, s) = (opt(0), opt(1));
+                let (p, s) = (
+                    opt(0),
+                    scale.map_or_else(|| quote! { None }, |n| quote! { Some(#n) }),
+                );
                 Some(quote! { #ty::Numeric { precision: #p, scale: #s } })
             }
             "real" | "float4" => simple("Real"),

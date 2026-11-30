@@ -421,7 +421,10 @@ fn type_parameters_out_of_range() {
         // PostgreSQL 15: NUMERIC scale must be between -1000 and 1000
         n(Some(1), Some(1001)),
         n(Some(1000), Some(1001)),
-        n(Some(1), Some(u32::MAX)),
+        n(Some(1), Some(i32::MAX)),
+        n(Some(1), Some(i32::MIN)),
+        n(Some(5), Some(-1001)),
+        n(Some(1000), Some(-1001)),
         n(None, Some(2)),
         SqlType::Varchar(Some(0)),
         SqlType::Varchar(Some(10_485_761)),
@@ -444,6 +447,10 @@ fn type_parameters_out_of_range() {
         n(Some(1), Some(0)),
         n(Some(1000), None),
         n(Some(1000), Some(1000)),
+        // PostgreSQL 15+ accepts a negative scale down to -1000
+        n(Some(5), Some(-2)),
+        n(Some(1), Some(-1000)),
+        n(Some(1000), Some(-1000)),
         SqlType::Varchar(Some(1)),
         SqlType::Varchar(Some(10_485_760)),
         SqlType::Char(Some(10_485_760)),

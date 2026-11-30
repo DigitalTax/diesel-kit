@@ -578,7 +578,7 @@ pub enum SqlType {
         /// Total digits.
         precision: Option<u32>,
         /// Digits after the decimal point.
-        scale: Option<u32>,
+        scale: Option<i32>,
     },
     /// `real`.
     Real,

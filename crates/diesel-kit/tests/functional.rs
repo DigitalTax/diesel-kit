@@ -141,6 +141,20 @@ fn readme_example_compiles_and_validates() {
 }
 
 #[test]
+fn numeric_with_a_negative_scale() {
+    // PostgreSQL 15+: numeric(5, -2) rounds to hundreds; format_type() prints numeric(5,-2).
+    let model = schema! {
+        table t { a: numeric(5, -2), b: decimal(1000, -1000) }
+    };
+    let cols = &model.tables[0].columns;
+    let num = |precision, scale| SqlType::Numeric { precision, scale };
+    assert_eq!(cols[0].ty, num(Some(5), Some(-2)));
+    assert_eq!(cols[1].ty, num(Some(1000), Some(-1000)));
+    assert_eq!(cols[0].ty.to_string(), "numeric(5,-2)");
+    assert_eq!(model.validate(), Ok(()));
+}
+
+#[test]
 fn empty_invocation_is_an_empty_model() {
     assert_eq!(schema! {}, Model::new());
 }
@@ -657,6 +671,12 @@ fn spellings() -> Vec<(&'static str, SqlType, &'static str)> {
         ("numeric", n(None, None), "numeric"),
         ("numeric(10)", n(Some(10), None), "numeric(10,0)"),
         ("numeric(10,2)", n(Some(10), Some(2)), "numeric(10,2)"),
+        ("numeric(5,-2)", n(Some(5), Some(-2)), "numeric(5,-2)"),
+        (
+            "numeric(1000,-1000)",
+            n(Some(1000), Some(-1000)),
+            "numeric(1000,-1000)",
+        ),
         ("real", SqlType::Real, "real"),
         ("double", SqlType::DoublePrecision, "double precision"),
         ("boolean", SqlType::Boolean, "boolean"),

@@ -389,10 +389,25 @@ fn garbage_type(rng: &mut Rng, depth: usize) -> SqlType {
             Some(u32::MAX),
         ][r.below(8)]
     };
+    // Scales inside and outside PostgreSQL's -1000..=1000, negatives included.
+    let scale = |r: &mut Rng| {
+        [
+            None,
+            Some(0),
+            Some(-1),
+            Some(-2),
+            Some(1000),
+            Some(1001),
+            Some(-1000),
+            Some(-1001),
+            Some(i32::MAX),
+            Some(i32::MIN),
+        ][r.below(10)]
+    };
     match rng.below(10) {
         0 => SqlType::Numeric {
             precision: n(rng),
-            scale: n(rng),
+            scale: scale(rng),
         },
         1 => SqlType::Varchar(n(rng)),
         2 => SqlType::Char(n(rng)),

@@ -455,14 +455,9 @@ impl Validator<'_> {
             SqlType::Numeric { precision, scale } => {
                 if matches!(precision, Some(p) if !(1..=1000).contains(p)) {
                     bad(self, "numeric precision must be between 1 and 1000".into());
-                } else if let (Some(p), Some(s)) = (precision, scale) {
-                    if s > p {
-                        bad(
-                            self,
-                            format!("numeric scale ({s}) cannot exceed precision ({p})"),
-                        );
-                    }
-                } else if scale.is_some() {
+                } else if matches!(scale, Some(s) if !(-1000..=1000).contains(s)) {
+                    bad(self, "numeric scale must be between -1000 and 1000".into());
+                } else if precision.is_none() && scale.is_some() {
                     bad(self, "numeric scale needs a precision".into());
                 }
             }
@@ -695,9 +690,7 @@ impl Validator<'_> {
         let min = q.min_value.unwrap_or(if ascending { 1 } else { i64::MIN });
         let max = q.max_value.unwrap_or(if ascending { i64::MAX } else { -1 });
         let start = q.start.unwrap_or(if ascending { min } else { max });
-        // PostgreSQL also rejects MINVALUE equal to MAXVALUE; only a strictly inverted range is reported here
-        // (docs/design.md, "Known differences").
-        if min > max {
+        if min >= max {
             bad(
                 self,
                 format!("MINVALUE ({min}) must be less than MAXVALUE ({max})"),
