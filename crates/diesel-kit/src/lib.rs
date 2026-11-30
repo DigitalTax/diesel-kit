@@ -100,6 +100,7 @@ extern crate self as diesel_kit;
 
 pub mod model;
 mod pgname;
+pub mod schema_rs;
 pub mod snapshot;
 mod sqlnorm;
 mod validate;

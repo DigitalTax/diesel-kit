@@ -14,6 +14,7 @@ fn every_known_failure_belongs_to_a_test() {
         "adversarial.rs",
         "snapshot.rs",
         "snapshot_sql.rs",
+        "schema_rs.rs",
     ]
     .iter()
     .map(|f| std::fs::read_to_string(dir.join(f)).unwrap_or_default())
