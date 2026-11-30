@@ -297,7 +297,10 @@ fn space_between(prev: &Token, cur: &Token) -> bool {
 pub(crate) fn normalize(sql: &str) -> Result<String, SqlSyntaxError> {
     let all = tokenize(sql)?;
     let (from, to) = strip_outer(&all);
-    let tokens = all.get(from..to).unwrap_or_default();
+    Ok(join(all.get(from..to).unwrap_or_default()))
+}
+
+fn join(tokens: &[Token]) -> String {
     let mut out = String::new();
     for (i, token) in tokens.iter().enumerate() {
         if let Some(prev) = i.checked_sub(1).and_then(|p| tokens.get(p))
@@ -307,7 +310,72 @@ pub(crate) fn normalize(sql: &str) -> Result<String, SqlSyntaxError> {
         }
         out.push_str(&token.text);
     }
-    Ok(out)
+    out
+}
+
+/// `true` when `name` appears as an identifier token (quoting aware). Conservative: qualified and called uses count.
+pub(crate) fn mentions(sql: &str, name: &str) -> bool {
+    let name = crate::pgname::quote_identifier(name);
+    tokenize(sql).is_ok_and(|t| t.iter().any(|t| t.kind == Kind::Word && t.text == name))
+}
+
+/// `true` when the expression calls the function `schema.name(`: `name(` counts only in `public` (the search path),
+/// `schema.name(` always.
+pub(crate) fn calls(sql: &str, schema: &str, name: &str) -> bool {
+    let (qs, qn) = (
+        crate::pgname::quote_identifier(schema),
+        crate::pgname::quote_identifier(name),
+    );
+    let Ok(t) = tokenize(sql) else { return false };
+    t.iter().enumerate().any(|(i, tok)| {
+        if tok.kind != Kind::Word
+            || tok.text != qn
+            || t.get(i + 1).map(|n| n.kind) != Some(Kind::Open)
+        {
+            return false;
+        }
+        match i.checked_sub(1).and_then(|p| t.get(p)) {
+            Some(d) if d.kind == Kind::Dot => i
+                .checked_sub(2)
+                .and_then(|p| t.get(p))
+                .is_some_and(|q| q.kind == Kind::Word && q.text == qs),
+            _ => schema == "public",
+        }
+    })
+}
+
+/// Renames the column `from` to `to` in an expression the way PostgreSQL does when the column is renamed: only bare
+/// identifier tokens (quoting aware) that are not qualified, called, cast targets or typed-literal prefixes change.
+/// Returns the normalized result, or `None` when the expression cannot be lexed.
+pub(crate) fn rename_column(sql: &str, from: &str, to: &str) -> Option<String> {
+    let all = tokenize(sql).ok()?;
+    let (start, end) = strip_outer(&all);
+    let tokens = all.get(start..end)?;
+    let (from, to) = (
+        crate::pgname::quote_identifier(from),
+        crate::pgname::quote_identifier(to),
+    );
+    let renamed: Vec<Token> = tokens
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let prev = i.checked_sub(1).and_then(|p| tokens.get(p)).map(|p| p.kind);
+            let next = tokens.get(i + 1).map(|n| n.kind);
+            let bare = t.kind == Kind::Word
+                && t.text == from
+                && !matches!(prev, Some(Kind::Dot | Kind::Cast))
+                && !matches!(next, Some(Kind::Dot | Kind::Open | Kind::Literal));
+            if bare {
+                Token {
+                    kind: Kind::Word,
+                    text: to.clone(),
+                }
+            } else {
+                t.clone()
+            }
+        })
+        .collect();
+    Some(join(&renamed))
 }
 
 #[cfg(test)]
