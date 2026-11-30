@@ -75,6 +75,8 @@ Minimum supported PostgreSQL: 15. Where PostgreSQL's behaviour differs between v
   table that already has the name PostgreSQL would pick is reported as `DuplicateName` instead of being numbered.
 - Keyword quoting uses the union of PostgreSQL 15-17 keywords (`json` is quoted although 15 does not quote it).
 
+See [`generate.md`](generate.md) for how `generate` orders statements, renames and lays out files.
+
 ## Safety
 
 Dangerous changes (adding `NOT NULL` without a default, drops, type changes that rewrite a table, locking index builds)

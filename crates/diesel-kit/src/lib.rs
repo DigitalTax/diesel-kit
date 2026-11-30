@@ -98,6 +98,7 @@
 // Lets the macro's `::diesel_kit::...` paths resolve inside this crate too.
 extern crate self as diesel_kit;
 
+pub mod generate;
 pub mod model;
 mod pgname;
 pub mod schema_rs;

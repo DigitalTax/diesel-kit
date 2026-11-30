@@ -15,6 +15,8 @@ fn every_known_failure_belongs_to_a_test() {
         "snapshot.rs",
         "snapshot_sql.rs",
         "schema_rs.rs",
+        "generate.rs",
+        "generate_pg.rs",
     ]
     .iter()
     .map(|f| std::fs::read_to_string(dir.join(f)).unwrap_or_default())
@@ -25,6 +27,9 @@ fn every_known_failure_belongs_to_a_test() {
             dir.join("ui/known-failures")
                 .join(format!("{file}.rs"))
                 .exists()
+        } else if id.starts_with("pg.retype.") {
+            // built from the type pair
+            sources.contains("\"pg.retype.")
         } else if let Some(case) = id
             .strip_prefix("sql_type.")
             .or_else(|| id.strip_prefix("validate.sequence."))
