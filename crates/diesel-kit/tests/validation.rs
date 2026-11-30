@@ -418,7 +418,10 @@ fn type_parameters_out_of_range() {
     let bad = [
         n(Some(0), None),
         n(Some(1001), None),
-        n(Some(5), Some(6)),
+        // PostgreSQL 15: NUMERIC scale must be between -1000 and 1000
+        n(Some(1), Some(1001)),
+        n(Some(1000), Some(1001)),
+        n(Some(1), Some(u32::MAX)),
         n(None, Some(2)),
         SqlType::Varchar(Some(0)),
         SqlType::Varchar(Some(10_485_761)),
@@ -439,6 +442,7 @@ fn type_parameters_out_of_range() {
     }
     let good = [
         n(Some(1), Some(0)),
+        n(Some(1000), None),
         n(Some(1000), Some(1000)),
         SqlType::Varchar(Some(1)),
         SqlType::Varchar(Some(10_485_760)),
@@ -451,6 +455,14 @@ fn type_parameters_out_of_range() {
     for ty in good {
         expect_ok(&one(table("t").column(Column::new("c", ty))));
     }
+    // PostgreSQL 15+ accepts a scale above the precision (numeric(5,6), numeric(1,1000)).
+    known_failure("validate.numeric_scale_above_precision", || {
+        for (p, s) in [(5, 6), (1, 1000), (999, 1000)] {
+            expect_ok(&one(
+                table("t").column(Column::new("c", n(Some(p), Some(s))))
+            ));
+        }
+    });
 }
 
 #[test]
@@ -790,16 +802,35 @@ fn impossible_sequences_are_rejected() {
         ("start_above_max", q().start(100).max_value(10)),
         ("start_below_min", q().start(1).min_value(5)),
         ("cache_zero", q().cache(0)),
+        ("cache_negative", q().cache(-1)),
+        // MINVALUE (x) must be less than MAXVALUE (x)
+        ("min_equals_max", q().min_value(5).max_value(5)),
+        ("min_equals_default_max", q().min_value(i64::MAX)),
+        (
+            "max_equals_default_min_descending",
+            q().increment(-1).max_value(i64::MIN),
+        ),
+        // defaults follow the direction: ascending MINVALUE 1, descending MAXVALUE -1
+        ("max_below_default_min", q().max_value(-5)),
+        (
+            "min_above_default_max_descending",
+            q().increment(-1).min_value(5),
+        ),
+        (
+            "start_above_default_max_descending",
+            q().increment(-1).start(0),
+        ),
     ];
     for (id, s) in cases {
         known_failure(&format!("validate.sequence.{id}"), || {
             assert!(Model::new().with_sequence(s).validate().is_err());
         });
     }
+    expect_ok(&Model::new().with_sequence(q().min_value(i64::MAX - 1)));
     expect_ok(
         &Model::new().with_sequence(
             q().start(5)
-                .min_value(5)
+                .min_value(4)
                 .max_value(5)
                 .cache(1)
                 .increment(-1)
