@@ -8,10 +8,16 @@ use std::path::Path;
 #[test]
 fn every_known_failure_belongs_to_a_test() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
-    let sources: String = ["functional.rs", "validation.rs", "adversarial.rs"]
-        .iter()
-        .map(|f| std::fs::read_to_string(dir.join(f)).unwrap_or_default())
-        .collect();
+    let sources: String = [
+        "functional.rs",
+        "validation.rs",
+        "adversarial.rs",
+        "snapshot.rs",
+        "snapshot_sql.rs",
+    ]
+    .iter()
+    .map(|f| std::fs::read_to_string(dir.join(f)).unwrap_or_default())
+    .collect();
     let mut stale = Vec::new();
     for id in common::known().keys() {
         let found = if let Some(file) = id.strip_prefix("ui.") {
