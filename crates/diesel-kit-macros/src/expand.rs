@@ -98,8 +98,15 @@ pub fn expand(input: &Input) -> Result<TokenStream, syn::Error> {
         }
         return Err(first);
     }
+    // Statements, not one chained expression: the chain makes rustc's time and memory grow faster than the schema
+    // (and, in debug builds, the stack frame with it). Each table is built by its own function.
     let model = path("Model");
-    Ok(quote! { #model::new() #(#parts)* })
+    Ok(quote! {{
+        #[allow(unused_mut)]
+        let mut __dk = #model::new();
+        #(#parts)*
+        __dk
+    }})
 }
 
 fn key(q: &QName) -> Key {
@@ -126,6 +133,18 @@ impl Cx {
 
     fn collect(&mut self, input: &Input) {
         let mut taken: HashMap<Key, Span> = HashMap::new();
+        // Schemas first: `schema billing;` may come after the items that use it.
+        for item in &input.items {
+            if let Item::Schema(name) = item {
+                if self.schemas.contains(&name.text) {
+                    self.error(
+                        name.span,
+                        format!("schema `{}` is declared twice", name.text),
+                    );
+                }
+                self.schemas.push(name.text.clone());
+            }
+        }
         for item in &input.items {
             if let Item::Fragment { name, items } = item
                 && self
@@ -141,15 +160,6 @@ impl Cx {
         }
         for item in &input.items {
             match item {
-                Item::Schema(name) => {
-                    if self.schemas.contains(&name.text) {
-                        self.error(
-                            name.span,
-                            format!("schema `{}` is declared twice", name.text),
-                        );
-                    }
-                    self.schemas.push(name.text.clone());
-                }
                 Item::TypeAlias { name, sql } => {
                     self.reject_builtin(name);
                     if self
@@ -186,7 +196,7 @@ impl Cx {
                     self.tables.insert(key(&table.name), columns);
                     self.flat.insert(key(&table.name), flat);
                 }
-                Item::Raw { .. } | Item::Fragment { .. } => {}
+                Item::Schema(_) | Item::Raw { .. } | Item::Fragment { .. } => {}
             }
         }
     }
@@ -415,7 +425,7 @@ impl Cx {
         match item {
             Item::Schema(name) => {
                 let s = &name.text;
-                Some(quote! { .with_schema(#s) })
+                Some(quote! { __dk.schemas.push(::std::string::String::from(#s)); })
             }
             Item::TypeAlias { .. } | Item::Fragment { .. } => None,
             Item::Enum {
@@ -428,7 +438,7 @@ impl Cx {
                 let enum_ty = path("Enum");
                 let labels: Vec<String> = values.iter().map(syn::LitStr::value).collect();
                 let renamed = renamed.map(|r| quote! { .renamed_from(#r) });
-                Some(quote! { .with_enum(#enum_ty::new(#on, [#(#labels),*])#renamed) })
+                Some(quote! { __dk.enums.push(#enum_ty::new(#on, [#(#labels),*])#renamed); })
             }
             Item::Sequence { name, opts } => Some(self.sequence(name, opts)),
             Item::Table(table) => Some(self.table(table)),
@@ -489,7 +499,7 @@ impl Cx {
         }
         let on = object_name(&key(name));
         let seq = path("Sequence");
-        quote! { .with_sequence(#seq::new(#on) #(#calls)*) }
+        quote! { __dk.sequences.push(#seq::new(#on) #(#calls)*); }
     }
 
     fn raw(&mut self, name: &QName, opts: &[Opt]) -> Option<TokenStream> {
@@ -524,7 +534,7 @@ impl Cx {
         let kind = kind.map_or_else(|| quote! { #kind_ty::Other }, |k| quote! { #kind_ty::#k });
         let drop = drop.map(|d| quote! { .drop_sql(#d) });
         Some(
-            quote! { .with_object(#object::new(#on, #kind, #create)#drop.depends_on([#(#depends),*])) },
+            quote! { __dk.objects.push(#object::new(#on, #kind, #create)#drop.depends_on([#(#depends),*])); },
         )
     }
 
@@ -593,8 +603,8 @@ impl Cx {
         }
         let primary = match t.primary_keys.as_slice() {
             [] => None,
-            [(tokens, _)] => Some(tokens.clone()),
-            [(_, first), (_, second), ..] => {
+            [(tokens, _, cols)] => Some((tokens.clone(), cols.clone())),
+            [(_, first, _), (_, second, _), ..] => {
                 self.error(
                     *second,
                     "a table has one primary key; list all columns in one `primary_key([...])`",
@@ -604,17 +614,42 @@ impl Cx {
             }
         };
         let (table_ty, on) = (path("Table"), object_name(&k));
-        let (cols, uniques, fks, indexes, checks) =
-            (&t.columns, &t.uniques, &t.fks, &t.indexes, &t.checks);
-        let primary = primary.map(|p| quote! { .primary_key(#p) });
-        let renamed = attrs.renamed_from.map(|r| quote! { .renamed_from(#r) });
-        let rls = attrs.rls.then(|| quote! { .row_level_security() });
+        // PostgreSQL makes the columns of a table-level primary key NOT NULL.
+        let key_columns: HashSet<String> = primary.iter().flat_map(|(_, c)| c.clone()).collect();
+        let cols = t.columns.iter().map(|c| {
+            let (expr, not_null) = (
+                &c.expr,
+                key_columns
+                    .contains(&c.name)
+                    .then(|| quote! { .not_null() }),
+            );
+            quote! { __t.columns.push(#expr #not_null); }
+        });
+        let (uniques, fks, indexes, checks) = (&t.uniques, &t.fks, &t.indexes, &t.checks);
+        let primary = primary.map(|(p, _)| quote! { __t = __t.primary_key(#p); });
+        let renamed = attrs
+            .renamed_from
+            .map(|r| quote! { __t = __t.renamed_from(#r); });
+        let rls = attrs
+            .rls
+            .then(|| quote! { __t = __t.row_level_security(); });
         quote! {
-            .with_table(
-                #table_ty::new(#on) #renamed #rls
-                #(.column(#cols))* #primary #(.unique(#uniques))* #(.foreign_key(#fks))*
-                #(.index(#indexes))* #(.check(#checks))*
-            )
+            __dk.tables.push({
+                #[inline(never)]
+                fn __table() -> #table_ty {
+                    let mut __t = #table_ty::new(#on);
+                    #renamed
+                    #rls
+                    #(#cols)*
+                    #primary
+                    #(__t = __t.unique(#uniques);)*
+                    #(__t = __t.foreign_key(#fks);)*
+                    #(__t = __t.index(#indexes);)*
+                    #(__t = __t.check(#checks);)*
+                    __t
+                }
+                __table()
+            });
         }
     }
 
@@ -732,11 +767,16 @@ impl Cx {
             mods.insert(0, quote! { .not_null() });
         }
         let (column_ty, pk_ty, unique_ty) = (path("Column"), path("PrimaryKey"), path("Unique"));
-        t.columns
-            .push(quote! { #column_ty::new(#col_name, #ty) #(#mods)* });
+        t.columns.push(ColOut {
+            name: col_name.clone(),
+            expr: quote! { #column_ty::new(#col_name, #ty) #(#mods)* },
+        });
         if pk {
-            t.primary_keys
-                .push((quote! { #pk_ty::new([#col_name]) }, name.span));
+            t.primary_keys.push((
+                quote! { #pk_ty::new([#col_name]) },
+                name.span,
+                vec![col_name.clone()],
+            ));
         }
         if unique {
             t.uniques.push(quote! { #unique_ty::new([#col_name]) });
@@ -1045,7 +1085,7 @@ impl Cx {
                     }
                 }
                 if is_pk {
-                    t.primary_keys.push((tokens, head.name.span));
+                    t.primary_keys.push((tokens, head.name.span, cols));
                 } else {
                     t.uniques.push(tokens);
                 }
@@ -1318,10 +1358,15 @@ struct Attrs {
     rls: bool,
 }
 
+struct ColOut {
+    name: String,
+    expr: TokenStream,
+}
+
 #[derive(Default)]
 struct TableOut {
-    columns: Vec<TokenStream>,
-    primary_keys: Vec<(TokenStream, Span)>,
+    columns: Vec<ColOut>,
+    primary_keys: Vec<(TokenStream, Span, Vec<String>)>,
     uniques: Vec<TokenStream>,
     fks: Vec<TokenStream>,
     indexes: Vec<TokenStream>,

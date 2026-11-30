@@ -6,6 +6,8 @@
 
 use std::fmt;
 
+use crate::pgname;
+
 /// A schema-qualified name such as `public.invoices`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
@@ -335,21 +337,43 @@ impl Table {
         self
     }
 
-    /// Sets the primary key. Unnamed keys get PostgreSQL's default name, `<table>_pkey`.
+    /// Names of the relations this table owns or lives next to: the table, its keys' indexes and its indexes.
+    fn relation_name_taken(&self, name: &str) -> bool {
+        self.name.name == name
+            || self.primary_key.as_ref().is_some_and(|k| k.name == name)
+            || self.uniques.iter().any(|u| u.name == name)
+            || self.indexes.iter().any(|i| i.name == name)
+    }
+
+    /// Names of the table's constraints.
+    fn constraint_name_taken(&self, name: &str) -> bool {
+        self.primary_key.as_ref().is_some_and(|k| k.name == name)
+            || self.uniques.iter().any(|u| u.name == name)
+            || self.checks.iter().any(|c| c.name == name)
+            || self.foreign_keys.iter().any(|f| f.name == name)
+    }
+
+    /// Sets the primary key. Unnamed keys get PostgreSQL's default name, `<table>_pkey`, shortened to 63 bytes and
+    /// numbered (`_pkey1`) when the name is taken, as `ChooseRelationName` does.
     #[must_use]
     pub fn primary_key(mut self, mut value: PrimaryKey) -> Self {
         if value.name.is_empty() {
-            value.name = format!("{}_pkey", self.name.name);
+            value.name = pgname::choose_pkey_name(&self.name.name, |n| {
+                self.relation_name_taken(n) || self.constraint_name_taken(n)
+            });
         }
         self.primary_key = Some(value);
         self
     }
 
-    /// Adds a unique constraint. Unnamed ones get `<table>_<columns>_key`.
+    /// Adds a unique constraint. Unnamed ones get PostgreSQL's default name, `<table>_<columns>_key`, shortened to 63
+    /// bytes and numbered (`_key1`) when the name is taken.
     #[must_use]
     pub fn unique(mut self, mut value: Unique) -> Self {
         if value.name.is_empty() {
-            value.name = format!("{}_{}_key", self.name.name, value.columns.join("_"));
+            value.name = pgname::choose_name(&self.name.name, &value.columns, "key", |n| {
+                self.relation_name_taken(n) || self.constraint_name_taken(n)
+            });
         }
         self.uniques.push(value);
         self
@@ -369,11 +393,14 @@ impl Table {
         self
     }
 
-    /// Adds a foreign key. Unnamed ones get `<table>_<columns>_fkey`.
+    /// Adds a foreign key. Unnamed ones get PostgreSQL's default name, `<table>_<columns>_fkey`, shortened to 63 bytes
+    /// and numbered (`_fkey1`) when the name is taken by another constraint of the table.
     #[must_use]
     pub fn foreign_key(mut self, mut value: ForeignKey) -> Self {
         if value.name.is_empty() {
-            value.name = format!("{}_{}_fkey", self.name.name, value.columns.join("_"));
+            value.name = pgname::choose_name(&self.name.name, &value.columns, "fkey", |n| {
+                self.constraint_name_taken(n)
+            });
         }
         self.foreign_keys.push(value);
         self
@@ -614,23 +641,29 @@ impl SqlType {
     }
 }
 
+/// `time`, `timestamp` and `interval` as `format_type()` prints them: the precision goes before `with[out] time zone`.
 fn with_precision(
     f: &mut fmt::Formatter<'_>,
     base: &str,
     precision: Option<u32>,
-    tz: bool,
+    zone: Option<bool>,
 ) -> fmt::Result {
     f.write_str(base)?;
     if let Some(p) = precision {
         write!(f, "({p})")?;
     }
-    if tz {
-        f.write_str(" with time zone")?;
+    match zone {
+        Some(true) => f.write_str(" with time zone"),
+        Some(false) => f.write_str(" without time zone"),
+        None => Ok(()),
     }
-    Ok(())
 }
 
-/// Renders the type as PostgreSQL spells it, which is also the text used in snapshots and migrations.
+/// Renders the type the way PostgreSQL's `format_type()` prints it (`character varying(32)`, `numeric(10,2)`,
+/// `timestamp(3) without time zone`), which is also the canonical text used in snapshots and migrations.
+///
+/// Enum names are schema-qualified outside `public` and quoted only when PostgreSQL would quote them. Array
+/// dimensions are not part of a PostgreSQL type, so `integer[][]` is `integer[]`. [`SqlType::Custom`] is verbatim.
 impl fmt::Display for SqlType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -642,40 +675,49 @@ impl fmt::Display for SqlType {
             } => f.write_str("numeric"),
             Self::Numeric {
                 precision: Some(p),
-                scale: None,
-            } => write!(f, "numeric({p})"),
-            Self::Numeric {
-                precision: Some(p),
-                scale: Some(s),
-            } => write!(f, "numeric({p}, {s})"),
+                scale,
+            } => write!(f, "numeric({p},{})", scale.unwrap_or(0)),
             Self::Real => f.write_str("real"),
             Self::DoublePrecision => f.write_str("double precision"),
             Self::Boolean => f.write_str("boolean"),
             Self::Text => f.write_str("text"),
-            Self::Varchar(None) => f.write_str("varchar"),
-            Self::Varchar(Some(n)) => write!(f, "varchar({n})"),
-            Self::Char(None) => f.write_str("char"),
-            Self::Char(Some(n)) => write!(f, "char({n})"),
+            Self::Varchar(None) => f.write_str("character varying"),
+            Self::Varchar(Some(n)) => write!(f, "character varying({n})"),
+            Self::Char(None) => f.write_str("character(1)"),
+            Self::Char(Some(n)) => write!(f, "character({n})"),
             Self::Uuid => f.write_str("uuid"),
             Self::Date => f.write_str("date"),
             Self::Time {
                 precision,
                 with_time_zone,
-            } => with_precision(f, "time", *precision, *with_time_zone),
+            } => with_precision(f, "time", *precision, Some(*with_time_zone)),
             Self::Timestamp {
                 precision,
                 with_time_zone,
-            } => with_precision(f, "timestamp", *precision, *with_time_zone),
-            Self::Interval { precision } => with_precision(f, "interval", *precision, false),
+            } => with_precision(f, "timestamp", *precision, Some(*with_time_zone)),
+            Self::Interval { precision } => with_precision(f, "interval", *precision, None),
             Self::Bytea => f.write_str("bytea"),
             Self::Json => f.write_str("json"),
             Self::Jsonb => f.write_str("jsonb"),
             Self::Inet => f.write_str("inet"),
             Self::Cidr => f.write_str("cidr"),
-            Self::Enum(name) if name.schema == ObjectName::PUBLIC => write!(f, "\"{}\"", name.name),
-            Self::Enum(name) => write!(f, "\"{}\".\"{}\"", name.schema, name.name),
+            Self::Enum(name) if name.schema == ObjectName::PUBLIC => {
+                f.write_str(&pgname::quote_identifier(&name.name))
+            }
+            Self::Enum(name) => write!(
+                f,
+                "{}.{}",
+                pgname::quote_identifier(&name.schema),
+                pgname::quote_identifier(&name.name)
+            ),
             Self::Custom(sql) => f.write_str(sql),
-            Self::Array(inner) => write!(f, "{inner}[]"),
+            Self::Array(inner) => {
+                let mut element = &**inner;
+                while let Self::Array(next) = element {
+                    element = next;
+                }
+                write!(f, "{element}[]")
+            }
         }
     }
 }

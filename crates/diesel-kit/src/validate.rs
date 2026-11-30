@@ -4,12 +4,15 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::model::{
-    Column, DefaultValue, Enum, ForeignKey, Index, IndexKey, Model, ObjectName, SqlObject, SqlType,
-    Table,
+    Column, DefaultValue, Enum, ForeignKey, Index, IndexKey, Literal, Model, ObjectName, Sequence,
+    SqlObject, SqlType, Table,
 };
+use crate::pgname::MAX_IDENTIFIER_BYTES;
 
-/// PostgreSQL truncates identifiers longer than this many bytes.
-const MAX_IDENTIFIER_BYTES: usize = 63;
+/// PostgreSQL: tables can have at most 1600 columns.
+const MAX_COLUMNS: usize = 1600;
+/// PostgreSQL's `INDEX_MAX_KEYS`: columns of an index (key and `INCLUDE`), of a unique constraint or a foreign key.
+const MAX_INDEX_COLUMNS: usize = 32;
 
 /// What kind of problem a [`ValidationError`] reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -19,7 +22,7 @@ pub enum ValidationErrorKind {
     UndeclaredSchema,
     /// Two objects (or columns, labels...) share a name that must be unique.
     DuplicateName,
-    /// A name is empty or longer than PostgreSQL allows.
+    /// A name is empty, longer than 63 bytes or contains a NUL byte; or `public` is declared as a schema.
     InvalidName,
     /// A key, index or foreign key names a column that does not exist.
     UnknownColumn,
@@ -43,6 +46,12 @@ pub enum ValidationErrorKind {
     InvalidRename,
     /// Raw-SQL objects depend on each other in a loop.
     DependencyCycle,
+    /// A sequence option PostgreSQL rejects (`INCREMENT 0`, `MINVALUE` above `MAXVALUE`, `START` out of range...).
+    InvalidSequence,
+    /// A literal default that PostgreSQL would reject for the column type (or an enum value that is not a label).
+    InvalidDefault,
+    /// A PostgreSQL limit is exceeded (1600 columns in a table, 32 columns in an index or key).
+    LimitExceeded,
 }
 
 /// One problem found by [`Model::validate`].
@@ -74,6 +83,13 @@ impl Model {
     pub fn validate(&self) -> Result<(), Vec<ValidationError>> {
         let mut v = Validator {
             model: self,
+            tables: self.tables.iter().map(|t| (&t.name, t)).collect(),
+            enums: self.enums.iter().map(|e| (&e.name, e)).collect(),
+            known_names: (self.tables.iter().map(|t| &t.name))
+                .chain(self.enums.iter().map(|e| &e.name))
+                .chain(self.sequences.iter().map(|q| &q.name))
+                .chain(self.objects.iter().map(|o| &o.name))
+                .collect(),
             errors: Vec::new(),
         };
         v.run();
@@ -87,6 +103,11 @@ impl Model {
 
 struct Validator<'a> {
     model: &'a Model,
+    /// Lookups by name, built once so every check is linear in the size of the model.
+    tables: HashMap<&'a ObjectName, &'a Table>,
+    enums: HashMap<&'a ObjectName, &'a Enum>,
+    /// Everything a raw object can depend on: tables, enums, sequences and other objects.
+    known_names: HashSet<&'a ObjectName>,
     errors: Vec<ValidationError>,
 }
 
@@ -104,6 +125,10 @@ impl Validator<'_> {
         for e in &self.model.enums {
             self.enum_(e);
         }
+        for q in &self.model.sequences {
+            self.sequence(q);
+        }
+        self.renames();
         for t in &self.model.tables {
             self.table(t);
         }
@@ -120,11 +145,28 @@ impl Validator<'_> {
                 location,
                 format!("{what} name is empty"),
             );
-        } else if name.len() > MAX_IDENTIFIER_BYTES {
+        } else {
+            self.identifier_bytes(location, what, name);
+        }
+    }
+
+    /// The rules every PostgreSQL identifier (and enum label) follows: at most 63 bytes, no NUL byte.
+    fn identifier_bytes(&mut self, location: &str, what: &str, name: &str) {
+        if name.len() > MAX_IDENTIFIER_BYTES {
             self.err(
                 ValidationErrorKind::InvalidName,
                 location,
-                format!("{what} name `{name}` is {} bytes; PostgreSQL truncates names over {MAX_IDENTIFIER_BYTES}", name.len()),
+                format!(
+                    "{what} `{name}` is {} bytes; PostgreSQL allows at most {MAX_IDENTIFIER_BYTES}",
+                    name.len()
+                ),
+            );
+        }
+        if name.contains('\0') {
+            self.err(
+                ValidationErrorKind::InvalidName,
+                location,
+                format!("{what} `{}` contains a NUL byte", name.replace('\0', "\\0")),
             );
         }
     }
@@ -148,6 +190,13 @@ impl Validator<'_> {
         let mut seen_schemas = HashSet::new();
         for s in &self.model.schemas {
             self.identifier(&format!("schema {s}"), "schema", s);
+            if s == ObjectName::PUBLIC {
+                self.err(
+                    ValidationErrorKind::InvalidName,
+                    &format!("schema {s}"),
+                    "`public` always exists and is not declared",
+                );
+            }
             if !seen_schemas.insert(s.as_str()) {
                 self.err(
                     ValidationErrorKind::DuplicateName,
@@ -223,6 +272,7 @@ impl Validator<'_> {
         }
         let mut seen = HashSet::new();
         for v in &e.values {
+            self.identifier_bytes(&loc, "enum label", v);
             if !seen.insert(v) {
                 self.err(
                     ValidationErrorKind::DuplicateName,
@@ -257,18 +307,36 @@ impl Validator<'_> {
                 "`renamed_from` is the current name",
             );
         }
+        if t.columns.len() > MAX_COLUMNS {
+            self.err(
+                ValidationErrorKind::LimitExceeded,
+                &loc,
+                format!(
+                    "{} columns; PostgreSQL tables can have at most {MAX_COLUMNS}",
+                    t.columns.len()
+                ),
+            );
+        }
         self.columns(t, &loc);
         self.keys(t, &loc);
         for i in &t.indexes {
             self.index(t, i, &loc);
         }
-        let mut check_names = HashSet::new();
+        // All constraints of a table share one namespace. Primary keys and unique constraints are already compared
+        // with each other (and with indexes and tables) as relations; here checks and foreign keys join them.
+        let mut constraints: HashMap<&str, &'static str> = HashMap::new();
+        for (name, what) in t
+            .primary_key
+            .iter()
+            .map(|k| (&k.name, "key"))
+            .chain(t.uniques.iter().map(|u| (&u.name, "key")))
+        {
+            constraints.entry(name).or_insert(what);
+        }
         for c in &t.checks {
             let cloc = format!("{loc}, check {}", c.name);
             self.identifier(&cloc, "check", &c.name);
-            if !check_names.insert(&c.name) {
-                self.err(ValidationErrorKind::DuplicateName, &cloc, "declared twice");
-            }
+            self.constraint_name(&mut constraints, &c.name, "check", &cloc);
             if c.expression.trim().is_empty() {
                 self.err(
                     ValidationErrorKind::Empty,
@@ -277,19 +345,37 @@ impl Validator<'_> {
                 );
             }
         }
-        let mut fk_names = HashSet::new();
         for fk in &t.foreign_keys {
             let floc = format!("{loc}, foreign key {}", fk.name);
             self.identifier(&floc, "foreign key", &fk.name);
-            if !fk_names.insert(&fk.name) {
-                self.err(ValidationErrorKind::DuplicateName, &floc, "declared twice");
-            }
+            self.constraint_name(&mut constraints, &fk.name, "foreign key", &floc);
             self.foreign_key(t, fk, &floc);
+        }
+    }
+
+    fn constraint_name<'n>(
+        &mut self,
+        names: &mut HashMap<&'n str, &'static str>,
+        name: &'n str,
+        what: &'static str,
+        loc: &str,
+    ) {
+        match names.insert(name, what) {
+            Some(first) if first == what => {
+                self.err(ValidationErrorKind::DuplicateName, loc, "declared twice");
+            }
+            Some(first) => self.err(
+                ValidationErrorKind::DuplicateName,
+                loc,
+                format!("`{name}` is already used by a {first} of this table (constraint names are shared)"),
+            ),
+            None => {}
         }
     }
 
     fn columns(&mut self, t: &Table, loc: &str) {
         let mut names = HashSet::new();
+        let current: HashSet<&str> = t.columns.iter().map(|c| c.name.as_str()).collect();
         let mut old_names = HashSet::new();
         for c in &t.columns {
             let cloc = format!("{loc}, column {}", c.name);
@@ -298,7 +384,7 @@ impl Validator<'_> {
                 self.err(ValidationErrorKind::DuplicateName, &cloc, "declared twice");
             }
             if let Some(old) = &c.renamed_from {
-                if old == &c.name || t.find_column(old).is_some() {
+                if current.contains(old.as_str()) {
                     self.err(
                         ValidationErrorKind::InvalidRename,
                         &cloc,
@@ -344,6 +430,11 @@ impl Validator<'_> {
                     c.ty
                 ),
             );
+        }
+        if let Some(DefaultValue::Literal(lit)) = &c.default
+            && let Err(message) = self.literal_fits(&c.ty, lit)
+        {
+            self.err(ValidationErrorKind::InvalidDefault, loc, message);
         }
         if matches!(&c.default, Some(DefaultValue::Sql(s)) if s.trim().is_empty())
             || c.generated.as_ref().is_some_and(|s| s.trim().is_empty())
@@ -396,7 +487,7 @@ impl Validator<'_> {
                 bad(self, "custom type is empty".into());
             }
             SqlType::Enum(name) => {
-                if self.model.find_enum(name).is_none() {
+                if !self.enums.contains_key(name) {
                     self.err(
                         ValidationErrorKind::UnknownEnum,
                         loc,
@@ -413,6 +504,16 @@ impl Validator<'_> {
     fn column_list(&mut self, t: &Table, columns: &[String], loc: &str) {
         if columns.is_empty() {
             self.err(ValidationErrorKind::Empty, loc, "no columns given");
+        }
+        if columns.len() > MAX_INDEX_COLUMNS {
+            self.err(
+                ValidationErrorKind::LimitExceeded,
+                loc,
+                format!(
+                    "{} columns; PostgreSQL allows at most {MAX_INDEX_COLUMNS} in a key",
+                    columns.len()
+                ),
+            );
         }
         let mut seen = HashSet::new();
         for c in columns {
@@ -470,6 +571,16 @@ impl Validator<'_> {
                 "an index needs at least one column or expression",
             );
         }
+        if i.columns.len() + i.include.len() > MAX_INDEX_COLUMNS {
+            self.err(
+                ValidationErrorKind::LimitExceeded,
+                &at,
+                format!(
+                    "{} columns (with `include`); PostgreSQL allows at most {MAX_INDEX_COLUMNS} in an index",
+                    i.columns.len() + i.include.len()
+                ),
+            );
+        }
         for key in i.columns.iter().map(|c| &c.key) {
             match key {
                 IndexKey::Column(c) if t.find_column(c).is_none() => self.err(
@@ -505,7 +616,7 @@ impl Validator<'_> {
 
     fn foreign_key(&mut self, t: &Table, fk: &ForeignKey, loc: &str) {
         self.column_list(t, &fk.columns, loc);
-        let Some(target) = self.model.find_table(&fk.references) else {
+        let Some(&target) = self.tables.get(&fk.references) else {
             self.err(
                 ValidationErrorKind::UnknownTable,
                 loc,
@@ -527,7 +638,22 @@ impl Validator<'_> {
                 );
             }
         }
-        if fk.columns.len() != fk.referenced_columns.len() {
+        if fk.columns.len() == fk.referenced_columns.len() {
+            for (c, r) in fk.columns.iter().zip(&fk.referenced_columns) {
+                if let (Some(from), Some(to)) = (t.find_column(c), target.find_column(r))
+                    && !fk_types_compatible(&from.ty, &to.ty)
+                {
+                    self.err(
+                        ValidationErrorKind::InvalidForeignKey,
+                        loc,
+                        format!(
+                            "key columns `{c}` and `{r}` are of incompatible types: {} and {}",
+                            from.ty, to.ty
+                        ),
+                    );
+                }
+            }
+        } else {
             self.err(
                 ValidationErrorKind::InvalidForeignKey,
                 loc,
@@ -537,7 +663,9 @@ impl Validator<'_> {
                     fk.referenced_columns.len()
                 ),
             );
-        } else if known
+        }
+        if fk.columns.len() == fk.referenced_columns.len()
+            && known
             && !fk.referenced_columns.is_empty()
             && !is_unique_key(target, &fk.referenced_columns)
         {
@@ -550,6 +678,136 @@ impl Validator<'_> {
                     target.name
                 ),
             );
+        }
+    }
+
+    fn sequence(&mut self, q: &Sequence) {
+        let loc = format!("sequence {}", q.name);
+        let bad = |this: &mut Self, message: String| {
+            this.err(ValidationErrorKind::InvalidSequence, &loc, message);
+        };
+        let increment = q.increment.unwrap_or(1);
+        if increment == 0 {
+            bad(self, "INCREMENT must not be zero".into());
+        }
+        // PostgreSQL's defaults depend on the direction.
+        let ascending = increment > 0;
+        let min = q.min_value.unwrap_or(if ascending { 1 } else { i64::MIN });
+        let max = q.max_value.unwrap_or(if ascending { i64::MAX } else { -1 });
+        let start = q.start.unwrap_or(if ascending { min } else { max });
+        // PostgreSQL also rejects MINVALUE equal to MAXVALUE; only a strictly inverted range is reported here
+        // (docs/design.md, "Known differences").
+        if min > max {
+            bad(
+                self,
+                format!("MINVALUE ({min}) must be less than MAXVALUE ({max})"),
+            );
+        }
+        if start < min {
+            bad(
+                self,
+                format!("START value ({start}) cannot be less than MINVALUE ({min})"),
+            );
+        }
+        if start > max {
+            bad(
+                self,
+                format!("START value ({start}) cannot be greater than MAXVALUE ({max})"),
+            );
+        }
+        if let Some(cache) = q.cache.filter(|c| *c < 1) {
+            bad(self, format!("CACHE ({cache}) must be greater than zero"));
+        }
+    }
+
+    /// `renamed_from` must name something that no other table, enum or sequence of the schema uses, and that no
+    /// other table or enum is renamed from.
+    fn renames(&mut self) {
+        let m = self.model;
+        let used: HashSet<(&str, &str)> = (m.tables.iter().map(|t| &t.name))
+            .chain(m.enums.iter().map(|e| &e.name))
+            .chain(m.sequences.iter().map(|q| &q.name))
+            .map(|n| (n.schema.as_str(), n.name.as_str()))
+            .collect();
+        let mut renamed: HashSet<(&str, &str)> = HashSet::new();
+        let items = (m.tables.iter().map(|t| (&t.name, &t.renamed_from, "table")))
+            .chain(m.enums.iter().map(|e| (&e.name, &e.renamed_from, "enum")));
+        for (name, old, what) in items {
+            let Some(old) = old else { continue };
+            let loc = format!("{what} {name}");
+            if *old != name.name && used.contains(&(name.schema.as_str(), old.as_str())) {
+                self.err(
+                    ValidationErrorKind::InvalidRename,
+                    &loc,
+                    format!(
+                        "`renamed_from = \"{old}\"` is still the name of another table, enum or sequence in schema `{}`",
+                        name.schema
+                    ),
+                );
+            }
+            if !renamed.insert((name.schema.as_str(), old.as_str())) {
+                self.err(
+                    ValidationErrorKind::InvalidRename,
+                    &loc,
+                    format!("`{old}` is renamed twice"),
+                );
+            }
+        }
+    }
+
+    /// Whether PostgreSQL accepts `lit` as the default of a column of type `ty`.
+    fn literal_fits(&self, ty: &SqlType, lit: &Literal) -> Result<(), String> {
+        let kind = match lit {
+            Literal::Bool(_) => "boolean",
+            Literal::Int(_) => "integer",
+            Literal::Number(_) => "numeric",
+            Literal::Text(_) => "text",
+        };
+        let wrong = || Err(format!("a {kind} default cannot be used for a {ty} column"));
+        let text = if let Literal::Text(t) = lit {
+            Some(t.as_str())
+        } else {
+            None
+        };
+        let invalid = |t: &str| Err(format!("invalid input syntax for type {ty}: \"{t}\""));
+        match ty {
+            SqlType::SmallInt | SqlType::Integer | SqlType::BigInt => match (lit, text) {
+                (Literal::Bool(_), _) => wrong(),
+                (_, Some(t)) => match parse_int(t) {
+                    Some(n) if int_range(ty).contains(&n) => Ok(()),
+                    Some(_) => Err(format!("value \"{t}\" is out of range for type {ty}")),
+                    None => invalid(t),
+                },
+                _ => Ok(()),
+            },
+            SqlType::Numeric { .. } | SqlType::Real | SqlType::DoublePrecision => match (lit, text)
+            {
+                (Literal::Bool(_), _) => wrong(),
+                (_, Some(t)) if !is_number(t) => invalid(t),
+                _ => Ok(()),
+            },
+            SqlType::Boolean => match (lit, text) {
+                (Literal::Bool(_), _) => Ok(()),
+                (_, Some(t)) if is_bool(t) => Ok(()),
+                (_, Some(t)) => invalid(t),
+                _ => wrong(),
+            },
+            SqlType::Text | SqlType::Varchar(_) | SqlType::Char(_) | SqlType::Custom(_) => Ok(()),
+            SqlType::Uuid => match text {
+                Some(t) if is_uuid(t) => Ok(()),
+                Some(t) => invalid(t),
+                None => wrong(),
+            },
+            SqlType::Enum(name) => match (text, self.enums.get(name)) {
+                (None, _) => wrong(),
+                (Some(t), Some(e)) if !e.values.iter().any(|v| v == t) => {
+                    Err(format!("invalid input value for enum {name}: \"{t}\""))
+                }
+                _ => Ok(()),
+            },
+            // Dates, times, intervals, json, bytea, network types and arrays are written as text.
+            _ if text.is_some() => Ok(()),
+            _ => wrong(),
         }
     }
 
@@ -567,18 +825,13 @@ impl Validator<'_> {
             );
         }
         for d in &o.depends_on {
-            let m = self.model;
-            let exists = m.find_table(d).is_some()
-                || m.find_enum(d).is_some()
-                || m.sequences.iter().any(|s| &s.name == d)
-                || m.objects.iter().any(|x| &x.name == d);
             if &o.name == d {
                 self.err(
                     ValidationErrorKind::DependencyCycle,
                     &loc,
                     "depends on itself",
                 );
-            } else if !exists {
+            } else if !self.known_names.contains(d) {
                 self.err(
                     ValidationErrorKind::UnknownDependency,
                     &loc,
@@ -662,4 +915,141 @@ fn is_unique_key(t: &Table, columns: &[String]) -> bool {
                     .collect();
                 cols.is_some_and(|c| same(&c))
             })
+}
+
+fn int_range(ty: &SqlType) -> std::ops::RangeInclusive<i128> {
+    match ty {
+        SqlType::SmallInt => i128::from(i16::MIN)..=i128::from(i16::MAX),
+        SqlType::Integer => i128::from(i32::MIN)..=i128::from(i32::MAX),
+        _ => i128::from(i64::MIN)..=i128::from(i64::MAX),
+    }
+}
+
+/// PostgreSQL's integer input: optional sign and surrounding spaces, decimal digits, or (PostgreSQL 16+) `0x`, `0o`
+/// and `0b` prefixes and `_` between digits. The most lenient reading of PostgreSQL 15 to 17 is accepted.
+fn parse_int(text: &str) -> Option<i128> {
+    let t = text.trim();
+    let (negative, body) = match t.as_bytes().first()? {
+        b'-' => (true, &t[1..]),
+        b'+' => (false, &t[1..]),
+        _ => (false, t),
+    };
+    let lower = body.to_ascii_lowercase();
+    let (radix, digits) = match lower.get(..2) {
+        Some("0x") => (16, &lower[2..]),
+        Some("0o") => (8, &lower[2..]),
+        Some("0b") => (2, &lower[2..]),
+        _ => (10, &lower[..]),
+    };
+    if digits.is_empty()
+        || digits.starts_with('_')
+        || digits.ends_with('_')
+        || digits.contains("__")
+    {
+        return None;
+    }
+    let value = i128::from_str_radix(&digits.replace('_', ""), radix).ok()?;
+    Some(if negative { -value } else { value })
+}
+
+/// `numeric` / `float` input: a decimal number with optional exponent, `NaN` or an infinity.
+fn is_number(text: &str) -> bool {
+    let t = text.trim();
+    parse_int(t).is_some() || t.parse::<f64>().is_ok()
+}
+
+/// PostgreSQL's `parse_bool`: unambiguous prefixes of `true`, `false`, `yes`, `no`, `on`, `off`, and `1` / `0`.
+fn is_bool(text: &str) -> bool {
+    let t = text.trim().to_ascii_lowercase();
+    let prefix_of = |word: &str| !t.is_empty() && word.starts_with(&t);
+    match t.as_str() {
+        "1" | "0" => true,
+        "o" => false,
+        _ => {
+            prefix_of("true")
+                || prefix_of("false")
+                || prefix_of("yes")
+                || prefix_of("no")
+                || prefix_of("on")
+                || prefix_of("off")
+        }
+    }
+}
+
+/// PostgreSQL's `uuid` input: 32 hex digits, optionally in braces, with hyphens after any group of four.
+fn is_uuid(text: &str) -> bool {
+    let t = text.trim();
+    let t = t
+        .strip_prefix('{')
+        .and_then(|r| r.strip_suffix('}'))
+        .unwrap_or(t);
+    let (mut digits, mut group) = (0, 0);
+    for c in t.chars() {
+        if c == '-' {
+            if group != 4 {
+                return false;
+            }
+            group = 0;
+        } else if c.is_ascii_hexdigit() {
+            digits += 1;
+            group += 1;
+            if group > 4 {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    digits == 32 && group > 0
+}
+
+/// Whether PostgreSQL can create a foreign key from a column of type `from` to one of type `to`: they share a btree
+/// operator family or `from` converts implicitly to `to`. Custom types are given the benefit of the doubt.
+fn fk_types_compatible(from: &SqlType, to: &SqlType) -> bool {
+    use SqlType::{
+        Array, BigInt, Boolean, Bytea, Char, Cidr, Custom, Date, DoublePrecision, Enum, Inet,
+        Integer, Interval, Json, Jsonb, Numeric, Real, SmallInt, Text, Time, Timestamp, Uuid,
+        Varchar,
+    };
+    let int = |t: &SqlType| matches!(t, SmallInt | Integer | BigInt);
+    let float = |t: &SqlType| matches!(t, Real | DoublePrecision);
+    let numeric = |t: &SqlType| matches!(t, Numeric { .. });
+    let character = |t: &SqlType| matches!(t, Text | Varchar(_) | Char(_));
+    let datetime = |t: &SqlType| matches!(t, Date | Timestamp { .. });
+    match (from, to) {
+        (Custom(_), _) | (_, Custom(_)) => true,
+        (Array(a), Array(b)) => fk_types_compatible(a, b),
+        (Array(_), _) | (_, Array(_)) => false,
+        (Enum(a), Enum(b)) => a == b,
+        (a, b) if int(a) => int(b) || numeric(b) || float(b),
+        (a, b) if numeric(a) => numeric(b) || float(b),
+        (a, b) if float(a) => float(b),
+        (a, b) if character(a) => character(b),
+        (a, b) if datetime(a) => datetime(b),
+        (Boolean, Boolean)
+        | (Uuid, Uuid)
+        | (Bytea, Bytea)
+        | (Json, Json)
+        | (Jsonb, Jsonb)
+        | (Interval { .. }, Interval { .. })
+        | (Inet | Cidr, Inet | Cidr)
+        | (
+            Time {
+                with_time_zone: false,
+                ..
+            },
+            Time { .. },
+        )
+        | (
+            Time {
+                with_time_zone: true,
+                ..
+            },
+            Time {
+                with_time_zone: true,
+                ..
+            },
+        ) => true,
+        _ => false,
+    }
 }
