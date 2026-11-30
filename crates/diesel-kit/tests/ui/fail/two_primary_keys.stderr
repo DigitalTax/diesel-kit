@@ -1,0 +1,11 @@
+error: a table has one primary key; list all columns in one `primary_key([...])`
+ --> tests/ui/fail/two_primary_keys.rs:5:13
+  |
+5 |             b: integer().primary_key(),
+  |             ^
+
+error: first primary key
+ --> tests/ui/fail/two_primary_keys.rs:4:13
+  |
+4 |             a: integer().primary_key(),
+  |             ^

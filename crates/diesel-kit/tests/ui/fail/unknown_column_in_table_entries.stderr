@@ -1,0 +1,35 @@
+error: unknown column `zz` in this table; it has: a
+ --> tests/ui/fail/unknown_column_in_table_entries.rs:5:26
+  |
+5 |             primary_key([zz]),
+  |                          ^^
+
+error: unknown column `yy` in this table; it has: a
+ --> tests/ui/fail/unknown_column_in_table_entries.rs:6:24
+  |
+6 |             unique([a, yy]),
+  |                        ^^
+
+error: unknown column `xx` in this table; it has: a
+ --> tests/ui/fail/unknown_column_in_table_entries.rs:7:26
+  |
+7 |             foreign_key([xx]).references(t, [a]),
+  |                          ^^
+
+error: unknown column `ww` in this table; it has: a
+ --> tests/ui/fail/unknown_column_in_table_entries.rs:8:27
+  |
+8 |             index("t_i", [ww, sql("lower(a)"), "vv"]).include([uu]),
+  |                           ^^
+
+error: unknown column `vv` in this table; it has: a
+ --> tests/ui/fail/unknown_column_in_table_entries.rs:8:48
+  |
+8 |             index("t_i", [ww, sql("lower(a)"), "vv"]).include([uu]),
+  |                                                ^^^^
+
+error: unknown column `uu` in this table; it has: a
+ --> tests/ui/fail/unknown_column_in_table_entries.rs:8:64
+  |
+8 |             index("t_i", [ww, sql("lower(a)"), "vv"]).include([uu]),
+  |                                                                ^^

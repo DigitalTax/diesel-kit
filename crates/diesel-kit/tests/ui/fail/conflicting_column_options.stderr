@@ -1,0 +1,17 @@
+error: `default_sql` conflicts with `default`: a column has only one of default, generated and identity
+ --> tests/ui/fail/conflicting_column_options.rs:4:37
+  |
+4 |             a: integer().default(1).default_sql("2"),
+  |                                     ^^^^^^^^^^^
+
+error: `generated_always_as` conflicts with `identity_always`: a column has only one of default, generated and identity
+ --> tests/ui/fail/conflicting_column_options.rs:5:44
+  |
+5 |             b: integer().identity_always().generated_always_as("1"),
+  |                                            ^^^^^^^^^^^^^^^^^^^
+
+error: `default` conflicts with `default`: a column has only one of default, generated and identity
+ --> tests/ui/fail/conflicting_column_options.rs:6:37
+  |
+6 |             c: integer().default(1).default(2),
+  |                                     ^^^^^^^

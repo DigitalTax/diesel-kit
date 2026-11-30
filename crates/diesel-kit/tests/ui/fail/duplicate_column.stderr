@@ -1,0 +1,23 @@
+error: duplicate column `id`
+ --> tests/ui/fail/duplicate_column.rs:4:34
+  |
+4 |         table t { id: integer(), id: text(), created_at: date(), ..stamps }
+  |                                  ^^
+
+error: first defined here
+ --> tests/ui/fail/duplicate_column.rs:4:19
+  |
+4 |         table t { id: integer(), id: text(), created_at: date(), ..stamps }
+  |                   ^^
+
+error: duplicate column `created_at`
+ --> tests/ui/fail/duplicate_column.rs:3:26
+  |
+3 |         columns stamps { created_at: timestamptz() }
+  |                          ^^^^^^^^^^
+
+error: first defined here
+ --> tests/ui/fail/duplicate_column.rs:4:46
+  |
+4 |         table t { id: integer(), id: text(), created_at: date(), ..stamps }
+  |                                              ^^^^^^^^^^

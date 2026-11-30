@@ -1,0 +1,59 @@
+error: expected a column type such as `text()` or `numeric(18, 4)`
+ --> tests/ui/fail/arguments.rs:4:16
+  |
+4 |             a: integer,
+  |                ^^^^^^^
+
+error: `varchar` takes 0 to 1 argument(s), found 2
+ --> tests/ui/fail/arguments.rs:5:23
+  |
+5 |             b: varchar(1, 2),
+  |                       ^^^^^^
+
+error: `not_null` takes 0 argument(s), found 1
+ --> tests/ui/fail/arguments.rs:6:31
+  |
+6 |             c: text().not_null(true),
+  |                               ^^^^^^
+
+error: a type parameter must be a non-negative 32-bit integer
+ --> tests/ui/fail/arguments.rs:7:25
+  |
+7 |             d: varchar(-1),
+  |                         ^
+
+error: a type parameter must be a non-negative 32-bit integer
+ --> tests/ui/fail/arguments.rs:8:24
+  |
+8 |             e: numeric(4294967296),
+  |                        ^^^^^^^^^^
+
+error: a default must be a string, number or boolean, found a list; use `default_sql("..")` for expressions
+ --> tests/ui/fail/arguments.rs:9:31
+  |
+9 |             f: text().default([1]),
+  |                               ^^^
+
+error: expected a string, found a name
+  --> tests/ui/fail/arguments.rs:10:35
+   |
+10 |             h: text().default_sql(now),
+   |                                   ^^^
+
+error: expected a string, found an integer
+  --> tests/ui/fail/arguments.rs:11:19
+   |
+11 |             check(1, "a > 0"),
+   |                   ^
+
+error: expected a string, found a name
+  --> tests/ui/fail/arguments.rs:12:19
+   |
+12 |             index(i, [a]),
+   |                   ^
+
+error: expected a list in brackets, found a name
+  --> tests/ui/fail/arguments.rs:13:20
+   |
+13 |             unique(a),
+   |                    ^

@@ -1,0 +1,5 @@
+error: expected `schema`, `type`, `enum`, `sequence`, `columns`, `table` or `raw`
+ --> tests/ui/fail/unknown_item.rs:3:9
+  |
+3 |         view v { create = "SELECT 1" }
+  |         ^^^^

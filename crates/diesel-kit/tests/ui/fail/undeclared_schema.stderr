@@ -1,0 +1,23 @@
+error: schema `ghost` is not declared; add `schema ghost;`
+ --> tests/ui/fail/undeclared_schema.rs:3:14
+  |
+3 |         enum ghost.e { "a" }
+  |              ^^^^^
+
+error: schema `ghost` is not declared; add `schema ghost;`
+ --> tests/ui/fail/undeclared_schema.rs:4:18
+  |
+4 |         sequence ghost.s {}
+  |                  ^^^^^
+
+error: schema `ghost` is not declared; add `schema ghost;`
+ --> tests/ui/fail/undeclared_schema.rs:5:15
+  |
+5 |         table ghost.t { id: integer() }
+  |               ^^^^^
+
+error: schema `ghost` is not declared; add `schema ghost;`
+ --> tests/ui/fail/undeclared_schema.rs:6:13
+  |
+6 |         raw ghost.r { create = "SELECT 1" }
+  |             ^^^^^
