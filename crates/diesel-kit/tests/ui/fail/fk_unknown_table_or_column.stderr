@@ -1,0 +1,23 @@
+error: table `p` has no column `nope`; it has: id
+ --> tests/ui/fail/fk_unknown_table_or_column.rs:5:39
+  |
+5 |             a: integer().references(p.nope),
+  |                                       ^^^^
+
+error: foreign key references unknown table `gone`; this schema has: p, t
+ --> tests/ui/fail/fk_unknown_table_or_column.rs:6:37
+  |
+6 |             b: integer().references(gone.id),
+  |                                     ^^^^
+
+error: foreign key references unknown table `billing.p`; this schema has: p, t
+ --> tests/ui/fail/fk_unknown_table_or_column.rs:7:37
+  |
+7 |             c: integer().references(billing.p.id),
+  |                                     ^^^^^^^
+
+error: table `p` has no column `missing`; it has: id
+ --> tests/ui/fail/fk_unknown_table_or_column.rs:8:45
+  |
+8 |             foreign_key([a]).references(p, [missing]),
+  |                                             ^^^^^^^

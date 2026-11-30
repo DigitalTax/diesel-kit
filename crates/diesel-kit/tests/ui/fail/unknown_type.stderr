@@ -1,0 +1,11 @@
+error: unknown type `txt`: expected a built-in type (smallint, int2, integer, int, int4, bigint, int8, numeric, decimal, real, float4, double, double_precision, float8, boolean, bool, text, varchar, char, uuid, date, time, timetz, timestamp, timestamptz, interval, bytea, json, jsonb, inet, cidr, custom), `custom("sql")`, or an enum or `type` alias declared in this schema (qualify enums outside `public` as `schema.name()`)
+ --> tests/ui/fail/unknown_type.rs:3:22
+  |
+3 |         table t { a: txt(), b: billing.status() }
+  |                      ^^^
+
+error: unknown type `status`: expected a built-in type (smallint, int2, integer, int, int4, bigint, int8, numeric, decimal, real, float4, double, double_precision, float8, boolean, bool, text, varchar, char, uuid, date, time, timetz, timestamp, timestamptz, interval, bytea, json, jsonb, inet, cidr, custom), `custom("sql")`, or an enum or `type` alias declared in this schema
+ --> tests/ui/fail/unknown_type.rs:3:40
+  |
+3 |         table t { a: txt(), b: billing.status() }
+  |                                        ^^^^^^

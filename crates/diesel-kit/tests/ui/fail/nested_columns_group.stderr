@@ -1,0 +1,5 @@
+error: a `columns` group cannot include another group
+ --> tests/ui/fail/nested_columns_group.rs:4:41
+  |
+4 |         columns outer { y: integer(), ..inner }
+  |                                         ^^^^^

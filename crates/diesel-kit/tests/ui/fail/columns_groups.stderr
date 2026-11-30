@@ -1,0 +1,11 @@
+error: columns `a` are declared twice
+ --> tests/ui/fail/columns_groups.rs:5:17
+  |
+5 |         columns a { z: integer() }
+  |                 ^
+
+error: unknown `columns` group `nope`; declared: a, b
+ --> tests/ui/fail/columns_groups.rs:6:26
+  |
+6 |         table t { ..a, ..nope }
+  |                          ^^^^

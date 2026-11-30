@@ -1,0 +1,41 @@
+error: duplicate column `id`
+ --> tests/ui/fail/several_errors_at_once.rs:4:33
+  |
+4 |         table a { id: integr(), id: text() }
+  |                                 ^^
+
+error: first defined here
+ --> tests/ui/fail/several_errors_at_once.rs:4:19
+  |
+4 |         table a { id: integr(), id: text() }
+  |                   ^^
+
+error: schema `ghost` is not declared; add `schema ghost;`
+ --> tests/ui/fail/several_errors_at_once.rs:6:14
+  |
+6 |         enum ghost.e { "x" }
+  |              ^^^^^
+
+error: unknown type `integr`: expected a built-in type (smallint, int2, integer, int, int4, bigint, int8, numeric, decimal, real, float4, double, double_precision, float8, boolean, bool, text, varchar, char, uuid, date, time, timetz, timestamp, timestamptz, interval, bytea, json, jsonb, inet, cidr, custom), `custom("sql")`, or an enum or `type` alias declared in this schema (qualify enums outside `public` as `schema.name()`)
+ --> tests/ui/fail/several_errors_at_once.rs:4:23
+  |
+4 |         table a { id: integr(), id: text() }
+  |                       ^^^^^^
+
+error: table `a` has no column `nope`; it has: id
+ --> tests/ui/fail/several_errors_at_once.rs:5:45
+  |
+5 |         table b { x: integer().references(a.nope), unique([ghost]) }
+  |                                             ^^^^
+
+error: unknown column `ghost` in this table; it has: x
+ --> tests/ui/fail/several_errors_at_once.rs:5:60
+  |
+5 |         table b { x: integer().references(a.nope), unique([ghost]) }
+  |                                                            ^^^^^
+
+error: unknown kind `nope`; expected function, trigger, policy, grant, view, extension or other
+ --> tests/ui/fail/several_errors_at_once.rs:7:24
+  |
+7 |         raw r { kind = nope, create = "x" }
+  |                        ^^^^

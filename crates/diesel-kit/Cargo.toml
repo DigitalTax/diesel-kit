@@ -16,3 +16,6 @@ diesel-kit-macros = { path = "../diesel-kit-macros", version = "0.0.0" }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+trybuild = "1"

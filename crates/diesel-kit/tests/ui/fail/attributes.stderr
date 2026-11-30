@@ -1,0 +1,17 @@
+error: unknown attribute; expected one of: renamed_from, row_level_security
+ --> tests/ui/fail/attributes.rs:3:9
+  |
+3 |         #[foo]
+  |         ^
+
+error: malformed `renamed_from` attribute
+ --> tests/ui/fail/attributes.rs:5:9
+  |
+5 |         #[renamed_from(old)]
+  |         ^
+
+error: unknown attribute; expected one of: renamed_from
+ --> tests/ui/fail/attributes.rs:7:9
+  |
+7 |         #[row_level_security]
+  |         ^

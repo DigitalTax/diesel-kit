@@ -1,0 +1,47 @@
+error: expected `table.column` or `schema.table.column`
+ --> tests/ui/fail/foreign_key_shapes.rs:5:37
+  |
+5 |             a: integer().references(p),
+  |                                     ^
+
+error: unknown action `explode`; expected one of: no_action, restrict, cascade, set_null, set_default
+ --> tests/ui/fail/foreign_key_shapes.rs:6:52
+  |
+6 |             b: integer().references(p.a).on_delete(explode),
+  |                                                    ^^^^^^^
+
+error: 2 column(s) reference 1 column(s); the counts must match
+ --> tests/ui/fail/foreign_key_shapes.rs:9:47
+  |
+9 |             foreign_key([x, y]).references(p, [a]),
+  |                                               ^^^
+
+error: a foreign key needs `.references(table, [columns])`
+  --> tests/ui/fail/foreign_key_shapes.rs:10:13
+   |
+10 |             foreign_key([x]),
+   |             ^^^^^^^^^^^
+
+error: start with `.references(table, [columns])`
+  --> tests/ui/fail/foreign_key_shapes.rs:11:30
+   |
+11 |             foreign_key([y]).on_delete(cascade),
+   |                              ^^^^^^^^^
+
+error: `references` appears twice
+  --> tests/ui/fail/foreign_key_shapes.rs:12:49
+   |
+12 |             foreign_key([x]).references(p, [a]).references(p, [a]).frobnicate(),
+   |                                                 ^^^^^^^^^^
+
+error: unknown foreign key method `frobnicate`; expected name, on_delete, on_update, deferrable or initially_deferred
+  --> tests/ui/fail/foreign_key_shapes.rs:12:68
+   |
+12 |             foreign_key([x]).references(p, [a]).references(p, [a]).frobnicate(),
+   |                                                                    ^^^^^^^^^^
+
+error: expected a table name, found a string
+  --> tests/ui/fail/foreign_key_shapes.rs:13:41
+   |
+13 |             foreign_key([x]).references("p", [a]),
+   |                                         ^^^

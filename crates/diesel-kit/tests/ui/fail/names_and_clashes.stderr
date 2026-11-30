@@ -1,0 +1,59 @@
+error: schema `s` is declared twice
+ --> tests/ui/fail/names_and_clashes.rs:4:16
+  |
+4 |         schema s;
+  |                ^
+
+error: `text` is a built-in type name; pick another name
+ --> tests/ui/fail/names_and_clashes.rs:5:14
+  |
+5 |         type text = "citext";
+  |              ^^^^
+
+error: type `money` is declared twice
+ --> tests/ui/fail/names_and_clashes.rs:7:14
+  |
+7 |         type money = "numeric(18, 2)";
+  |              ^^^^^
+
+error: `uuid` is a built-in type name; pick another name
+ --> tests/ui/fail/names_and_clashes.rs:8:14
+  |
+8 |         enum uuid { "a" }
+  |              ^^^^
+
+error: `thing` is already used by another table, enum or sequence
+  --> tests/ui/fail/names_and_clashes.rs:10:15
+   |
+10 |         table thing { id: integer() }
+   |               ^^^^^
+
+error: first defined here (this table clashes)
+ --> tests/ui/fail/names_and_clashes.rs:9:14
+  |
+9 |         enum thing { "a" }
+  |              ^^^^^
+
+error: `thing` is already used by another table, enum or sequence
+  --> tests/ui/fail/names_and_clashes.rs:11:18
+   |
+11 |         sequence thing {}
+   |                  ^^^^^
+
+error: first defined here (this sequence clashes)
+  --> tests/ui/fail/names_and_clashes.rs:10:15
+   |
+10 |         table thing { id: integer() }
+   |               ^^^^^
+
+error: `money` takes no arguments
+  --> tests/ui/fail/names_and_clashes.rs:12:22
+   |
+12 |         table t { a: money(1), b: thing(2) }
+   |                      ^^^^^
+
+error: `thing` takes no arguments
+  --> tests/ui/fail/names_and_clashes.rs:12:35
+   |
+12 |         table t { a: money(1), b: thing(2) }
+   |                                   ^^^^^

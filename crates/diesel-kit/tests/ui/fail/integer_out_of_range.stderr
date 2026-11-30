@@ -1,0 +1,5 @@
+error: integer out of range for a 64-bit value
+ --> tests/ui/fail/integer_out_of_range.rs:3:34
+  |
+3 |         sequence q { max_value = 9223372036854775808 }
+  |                                  ^^^^^^^^^^^^^^^^^^^

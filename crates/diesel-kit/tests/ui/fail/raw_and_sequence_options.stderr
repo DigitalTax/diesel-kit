@@ -1,0 +1,71 @@
+error: a raw object needs `create = "SQL"`
+ --> tests/ui/fail/raw_and_sequence_options.rs:3:13
+  |
+3 |         raw no_create { kind = function }
+  |             ^^^^^^^^^
+
+error: unknown kind `table`; expected function, trigger, policy, grant, view, extension or other
+ --> tests/ui/fail/raw_and_sequence_options.rs:4:31
+  |
+4 |         raw bad_kind { kind = table, create = "x" }
+  |                               ^^^^^
+
+error: unknown option `owner`; expected kind, create, drop or depends_on
+ --> tests/ui/fail/raw_and_sequence_options.rs:5:37
+  |
+5 |         raw bad_opt { create = "x", owner = "me" }
+  |                                     ^^^^^
+
+error: expected a string, found an integer
+ --> tests/ui/fail/raw_and_sequence_options.rs:6:34
+  |
+6 |         raw bad_value { create = 1, depends_on = [1, "x", a.b.c] }
+  |                                  ^
+
+error: expected a table, enum, sequence or object name, found an integer
+ --> tests/ui/fail/raw_and_sequence_options.rs:6:51
+  |
+6 |         raw bad_value { create = 1, depends_on = [1, "x", a.b.c] }
+  |                                                   ^
+
+error: expected a table, enum, sequence or object name, found a string
+ --> tests/ui/fail/raw_and_sequence_options.rs:6:54
+  |
+6 |         raw bad_value { create = 1, depends_on = [1, "x", a.b.c] }
+  |                                                      ^^^
+
+error: expected `name` or `schema.name`
+ --> tests/ui/fail/raw_and_sequence_options.rs:6:59
+  |
+6 |         raw bad_value { create = 1, depends_on = [1, "x", a.b.c] }
+  |                                                           ^
+
+error: a raw object needs `create = "SQL"`
+ --> tests/ui/fail/raw_and_sequence_options.rs:6:13
+  |
+6 |         raw bad_value { create = 1, depends_on = [1, "x", a.b.c] }
+  |             ^^^^^^^^^
+
+error: `start` needs a value: `start = ...`
+ --> tests/ui/fail/raw_and_sequence_options.rs:7:22
+  |
+7 |         sequence q { start, cycle = true, step = 2, cache = "10" }
+  |                      ^^^^^
+
+error: `cycle` is a flag and takes no value
+ --> tests/ui/fail/raw_and_sequence_options.rs:7:29
+  |
+7 |         sequence q { start, cycle = true, step = 2, cache = "10" }
+  |                             ^^^^^
+
+error: unknown sequence option `step`; expected start, increment, min_value, max_value, cache or cycle
+ --> tests/ui/fail/raw_and_sequence_options.rs:7:43
+  |
+7 |         sequence q { start, cycle = true, step = 2, cache = "10" }
+  |                                           ^^^^
+
+error: expected an integer, found a string
+ --> tests/ui/fail/raw_and_sequence_options.rs:7:61
+  |
+7 |         sequence q { start, cycle = true, step = 2, cache = "10" }
+  |                                                             ^^^^

@@ -1,0 +1,53 @@
+error: unknown column method `nullable`; expected one of: not_null, array, default, default_sql, generated_always_as, identity_always, identity_by_default, primary_key, unique, references, on_delete, on_update, deferrable, initially_deferred, fk_name, renamed_from
+ --> tests/ui/fail/unknown_methods_and_entries.rs:4:26
+  |
+4 |             a: integer().nullable(),
+  |                          ^^^^^^^^
+
+error: `on_delete` applies to a preceding `references(..)`
+ --> tests/ui/fail/unknown_methods_and_entries.rs:5:37
+  |
+5 |             b: integer().not_null().on_delete(cascade),
+  |                                     ^^^^^^^^^
+
+error: `fk_name` applies to a preceding `references(..)`
+ --> tests/ui/fail/unknown_methods_and_entries.rs:6:26
+  |
+6 |             c: integer().fk_name("x"),
+  |                          ^^^^^^^
+
+error: unknown table entry `exclude`; expected primary_key, unique, foreign_key, index or check (columns are written `name: type()`)
+ --> tests/ui/fail/unknown_methods_and_entries.rs:7:13
+  |
+7 |             exclude([a]),
+  |             ^^^^^^^
+
+error: `check` takes no methods
+ --> tests/ui/fail/unknown_methods_and_entries.rs:8:34
+  |
+8 |             check("c1", "a > 0").not_valid(),
+  |                                  ^^^^^^^^^
+
+error: unknown method `deferrable`; expected one of: name, nulls_not_distinct
+ --> tests/ui/fail/unknown_methods_and_entries.rs:9:46
+  |
+9 |             unique([a]).nulls_not_distinct().deferrable(),
+  |                                              ^^^^^^^^^^
+
+error: unknown method `nulls_not_distinct`; expected one of: name
+  --> tests/ui/fail/unknown_methods_and_entries.rs:10:30
+   |
+10 |             primary_key([a]).nulls_not_distinct(),
+   |                              ^^^^^^^^^^^^^^^^^^
+
+error: unknown index column method `descending`; expected asc, desc, nulls_first, nulls_last or opclass
+  --> tests/ui/fail/unknown_methods_and_entries.rs:11:27
+   |
+11 |             index("i", [a.descending()]).concurrently(),
+   |                           ^^^^^^^^^^
+
+error: unknown index method `concurrently`; expected unique, using, where_sql or include
+  --> tests/ui/fail/unknown_methods_and_entries.rs:11:42
+   |
+11 |             index("i", [a.descending()]).concurrently(),
+   |                                          ^^^^^^^^^^^^
