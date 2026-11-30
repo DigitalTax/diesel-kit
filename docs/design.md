@@ -71,8 +71,6 @@ Minimum supported PostgreSQL: 15. Where PostgreSQL's behaviour differs between v
 
 ### Known differences from PostgreSQL
 
-- `SqlType::Numeric` stores the scale as `u32`, so the negative scale PostgreSQL 15 and later accept
-  (`numeric(5, -2)`) cannot be expressed.
 - Default names are made unique among the objects of their own table only; a table, sequence or index of another
   table that already has the name PostgreSQL would pick is reported as `DuplicateName` instead of being numbered.
 - Keyword quoting uses the union of PostgreSQL 15-17 keywords (`json` is quoted although 15 does not quote it).

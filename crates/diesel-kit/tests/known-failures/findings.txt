@@ -1,6 +1,2 @@
 // Known failures: findings against the library. Format: `id # what the contract says vs what the code does`.
 // Each line is a finding; delete it when the library is fixed (the test fails until you do).
-validate.numeric_scale_above_precision # PostgreSQL 15+ accepts numeric(p,s) with s > p (scale -1000..1000) vs validate rejects it as InvalidType
-validate.sequence.min_equals_max # PostgreSQL rejects MINVALUE (5) equal to MAXVALUE (5) vs validate accepts it
-validate.sequence.min_equals_default_max # PostgreSQL rejects MINVALUE i64::MAX equal to the default MAXVALUE vs validate accepts it
-validate.sequence.max_equals_default_min_descending # PostgreSQL rejects descending MAXVALUE i64::MIN equal to the default MINVALUE vs validate accepts it
