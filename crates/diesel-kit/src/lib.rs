@@ -99,6 +99,7 @@
 extern crate self as diesel_kit;
 
 pub mod generate;
+pub mod lint;
 pub mod model;
 mod pgname;
 pub mod schema_rs;
