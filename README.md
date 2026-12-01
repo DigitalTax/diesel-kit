@@ -13,7 +13,7 @@ diesel-kit is a community tool by [DigitalTax](https://github.com/DigitalTax); i
 
 `generate` · `migrate` · `push` · `pull` · `import-drizzle` · `check` · `drop`, and Diesel's `schema.rs` generated from
 the schema. See [docs/design.md](docs/design.md); dangerous-migration rules are in [docs/lint.md](docs/lint.md); applying
-migrations is in [docs/migrate.md](docs/migrate.md).
+migrations is in [docs/migrate.md](docs/migrate.md); the CI gate is in [docs/check.md](docs/check.md).
 
 ## Defining the schema
 
