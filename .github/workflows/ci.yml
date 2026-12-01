@@ -17,3 +17,37 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+
+  # The PostgreSQL suites run only when DIESEL_KIT_PG_CONTAINER names a running container (see the tests' docs);
+  # DIESEL_KIT_STRICT=1 turns every known failure into a failure, so nothing passes by being skipped.
+  postgres:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: ["15", "16", "17"]
+    env:
+      DIESEL_KIT_PG_CONTAINER: dk-pg
+      DIESEL_KIT_STRICT: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: pg
+      - name: Cache diesel_cli
+        id: diesel-cli
+        uses: actions/cache@v4
+        with:
+          path: target/diesel-cli
+          key: diesel-cli-2.4.0-${{ runner.os }}
+      - name: Install diesel_cli 2.4
+        if: steps.diesel-cli.outputs.cache-hit != 'true'
+        run: cargo install diesel_cli --version 2.4.0 --locked --no-default-features --features postgres-bundled --root target/diesel-cli
+      - name: Start PostgreSQL ${{ matrix.pg }}
+        run: |
+          docker run -d --name dk-pg -e POSTGRES_HOST_AUTH_METHOD=trust -p 127.0.0.1::5432 postgres:${{ matrix.pg }}
+          until docker exec dk-pg pg_isready -q; do sleep 1; done
+      - run: cargo test --no-fail-fast
