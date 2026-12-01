@@ -6,6 +6,7 @@
     clippy::expect_used,
     clippy::panic,
     clippy::too_many_lines,
+    clippy::assert_is_empty,
     reason = "tests"
 )]
 
