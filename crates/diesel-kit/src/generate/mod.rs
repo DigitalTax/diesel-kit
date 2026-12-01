@@ -33,7 +33,9 @@ use crate::snapshot::{Snapshot, SnapshotError};
 use crate::validate::ValidationError;
 
 pub use diff::diff;
-pub use files::{Generated, LatestSnapshot, generate, latest_snapshot, write_migration};
+pub use files::{
+    Generated, LatestSnapshot, MIGRATION_FILE_NAME, generate, latest_snapshot, write_migration,
+};
 
 /// One schema change. [`diff`] returns them in the order they must run.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -55,7 +55,8 @@
 //! `sequence name { start = 1, increment = 1, min_value = 1, max_value = 9, cache = 1, cycle }`,
 //! `columns name { ... }` (a reusable group such as `created_at`/`updated_at`, included in a table with `..name`),
 //! `table name { ... }` and `raw name { kind = ..., create = "...", drop = "...", depends_on = [...] }`.
-//! Names outside `public` are qualified: `billing.invoices`. `#[renamed_from = "old"]` goes on tables and enums,
+//! Names outside `public` are qualified: `billing.invoices`; any name can be a string for what an identifier cannot
+//! hold (`"Odd Schema"."Odd Table"`, `"Odd Column": integer()`, `"Odd Column".desc()`). `#[renamed_from = "old"]` goes on tables and enums,
 //! `#[row_level_security]` on tables.
 //!
 //! Column types: `smallint integer bigint` (also `int2 int4 int8`), `numeric(p, s)`, `real`, `double`, `boolean`,
@@ -78,6 +79,8 @@
 //! named. A table-level `primary_key([..])` makes its columns `NOT NULL`, as PostgreSQL does (a model built by hand
 //! must do it itself). A model is defined in **one** `schema!` invocation, so that foreign keys can be checked at
 //! compile time; its items can come in any order.
+//!
+//! [`pull`] goes the other way: it reads a database into a [`Model`] and writes it as a `schema!` definition.
 //!
 //! # Contract
 //!
@@ -105,6 +108,7 @@ pub mod lint;
 pub mod migrate;
 pub mod model;
 mod pgname;
+pub mod pull;
 pub mod schema_rs;
 pub mod snapshot;
 mod sqlnorm;
