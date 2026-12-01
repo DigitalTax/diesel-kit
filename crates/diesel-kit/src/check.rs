@@ -2,7 +2,7 @@
 //!
 //! The library never prints and never writes to the target database: callers read the returned [`CheckReport`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -309,37 +309,37 @@ pub fn check(
             .push(Failure::SchemaNotGenerated { changes });
     }
 
-    // 2. dangerous migrations
-    match lint::lint_migrations(dir) {
-        Ok(reports) => {
-            let statements: Vec<_> = reports
-                .iter()
-                .flat_map(|r| {
-                    let migration = r
-                        .file
-                        .parent()
-                        .and_then(|p| p.file_name())
-                        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                    r.report
-                        .unacknowledged
-                        .iter()
-                        .map(move |f| DangerousStatement {
+    // 2. dangerous migrations: each file on its own, so one bad comment does not hide the others
+    let mut statements = Vec::new();
+    let mut invalid = Vec::new();
+    for (migration, file) in
+        lint::list_migrations(dir, false).map_err(|e| CheckError::Io(e.to_string()))?
+    {
+        let sql = std::fs::read_to_string(&file)
+            .map_err(|e| CheckError::Io(format!("{}: {e}", file.display())))?;
+        match lint::lint_sql(&sql) {
+            Ok(r) => {
+                statements.extend(
+                    r.unacknowledged
+                        .into_iter()
+                        .map(|finding| DangerousStatement {
                             migration: migration.clone(),
-                            finding: f.clone(),
-                        })
-                })
-                .collect();
-            if !statements.is_empty() {
-                report
-                    .failures
-                    .push(Failure::DangerousMigration { statements });
+                            finding,
+                        }),
+                );
             }
+            Err(LintError::Io(m)) => return Err(CheckError::Io(m)),
+            Err(e) => invalid.push(Failure::LintInvalid {
+                message: format!("{migration}: {e}"),
+            }),
         }
-        Err(LintError::Io(m)) => return Err(CheckError::Io(m)),
-        Err(e) => report.failures.push(Failure::LintInvalid {
-            message: e.to_string(),
-        }),
     }
+    if !statements.is_empty() {
+        report
+            .failures
+            .push(Failure::DangerousMigration { statements });
+    }
+    report.failures.extend(invalid);
 
     // 3. applied files
     if let Some(client) = target {
@@ -384,7 +384,7 @@ pub fn check(
             return Ok(report);
         }
     }
-    let after_migrations = catalog::dump(&mut replayed).map_err(|e| dberr(&e))?;
+    let after_migrations = catalog::dump_keyed(&mut replayed).map_err(|e| dberr(&e))?;
     drop(replayed);
 
     let mut fresh = scratch_dbs.create()?;
@@ -393,24 +393,20 @@ pub fn check(
         tx.batch_execute(&m.sql).map_err(|e| dberr(&e))?;
         tx.commit().map_err(|e| dberr(&e))?;
     }
-    let from_schema = catalog::dump(&mut fresh).map_err(|e| dberr(&e))?;
+    let from_schema = catalog::dump_keyed(&mut fresh).map_err(|e| dberr(&e))?;
 
     let mut objects: BTreeMap<String, ObjectDrift> = BTreeMap::new();
-    let side = |lines: &[String],
-                other: &[String],
-                migrations: bool,
-                objects: &mut BTreeMap<String, ObjectDrift>| {
-        for l in lines
+    let mut side = |lines: &[(String, String)], other: &[(String, String)], migrations: bool| {
+        let other: BTreeSet<_> = other.iter().map(|(_, l)| l).collect();
+        for (key, l) in lines
             .iter()
-            .filter(|l| !catalog::is_drift(l) && !other.contains(l))
+            .filter(|(_, l)| !catalog::is_drift(l) && !other.contains(l))
         {
-            let o = objects
-                .entry(catalog::object(l).to_owned())
-                .or_insert_with(|| ObjectDrift {
-                    object: catalog::object(l).to_owned(),
-                    only_after_migrations: Vec::new(),
-                    only_in_schema: Vec::new(),
-                });
+            let o = objects.entry(key.clone()).or_insert_with(|| ObjectDrift {
+                object: key.clone(),
+                only_after_migrations: Vec::new(),
+                only_in_schema: Vec::new(),
+            });
             if migrations {
                 &mut o.only_after_migrations
             } else {
@@ -419,8 +415,8 @@ pub fn check(
             .push(l.clone());
         }
     };
-    side(&after_migrations, &from_schema, true, &mut objects);
-    side(&from_schema, &after_migrations, false, &mut objects);
+    side(&after_migrations, &from_schema, true);
+    side(&from_schema, &after_migrations, false);
     if !objects.is_empty() {
         report.failures.push(Failure::ReplayDrift {
             objects: objects.into_values().collect(),

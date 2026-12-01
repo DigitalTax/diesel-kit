@@ -948,7 +948,7 @@ fn whitespace_inside_function_bodies_is_not_drift() {
 
 #[test]
 fn weird_identifiers_are_named_whole_in_drift() {
-    // ObjectDrift.object is `kind schema.name`: a name with spaces must not be cut, nor merged with another one
+    // ObjectDrift.object is `kind schema.name` with PostgreSQL-quoted identifiers: a name with spaces must not be cut, nor merged with another one
     let Some(env) = env() else { return };
     env.generate("init", &v1());
     env.write(
@@ -959,12 +959,12 @@ fn weird_identifiers_are_named_whole_in_drift() {
     let r = env.check(&v1(), None);
     let objects = drift_objects(&r);
     for want in [
-        "table public.select",
-        "column public.select.ñandú 🦀",
-        "column public.select.we\"ird",
-        "table public.ﺵﺱ",
-        "table public.my table",
-        "table public.my other",
+        r#"table public."select""#,
+        r#"column public."select"."ñandú 🦀""#,
+        r#"column public."select"."we""ird""#,
+        r#"table public."ﺵﺱ""#,
+        r#"table public."my table""#,
+        r#"table public."my other""#,
     ] {
         assert!(
             objects.contains(&want.to_owned()),
