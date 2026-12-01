@@ -77,29 +77,29 @@ error here (`PullError::Invalid`).
 
 ## The files and the baseline
 
-`pull(client, schema_file, migrations_dir, options)` writes:
+`pull(client, schema_file, migrations_dir, options)` writes (the source database is only read):
 
 ```
 src/schema_def.rs                        pub fn schema() -> diesel_kit::Model { diesel_kit::schema! { .. } }
 migrations/0000_pull/snapshot.json       the schema as it is now
-migrations/0000_pull/migration.sql       comments only: no statements
+migrations/0000_pull/migration.sql       a header comment + the SQL that creates the whole schema from empty
 ```
 
 It refuses to run when `schema_file` exists or `migrations_dir` has any entry (`SchemaFileExists`, `HasHistory`): it
 starts a project, it never overwrites or joins one. Nothing is written when introspection or validation fails.
 
-`0000_pull` is a **baseline**. `migration.sql` has no statements on purpose: `migrate` finds it pending, runs nothing and
-records it as applied (with the hash of the file, like any migration), so the database it was pulled from is left as it
-is, and the next `generate` diffs against `snapshot.json` and writes `0001_..`. No change in `migrate` is needed.
+`0000_pull` is a **baseline**: its SQL is what `generate` would write for the pulled schema against an empty one. So a
+**fresh** database (a developer's, CI) gets the schema from a plain `migrate`, and `check` replays it without drift.
 
-Consequences, deliberately simple:
+A database that **already has** the schema (the one pulled from, staging, production) must not run it. Record it once
+instead, without running anything:
 
-- A database that is **not** the one pulled from (a developer's new database, CI) gets an empty baseline: create it from
-  a dump of the pulled database, then `migrate`. A baseline that creates the schema on an empty database and is skipped
-  on one that already has it is possible (a directive `migrate` would honour) but is a change of `migrate` and `check`
-  of its own, not done here.
-- `check` replays the migrations in an empty scratch database, so for a project that starts with a baseline it reports
-  `replay-drift` (the replay has none of the pulled schema) until that exists.
+```rust
+diesel_kit::migrate::mark_applied(&mut client, "migrations", "0000_pull")?;
+```
+
+`mark_applied` does **not** verify that the database matches the baseline: compare it yourself (`check` with a
+`target`, or a catalog diff) before relying on it. See [`migrate.md`](migrate.md). The CLI (#13) will expose it.
 
 ## Round trip
 

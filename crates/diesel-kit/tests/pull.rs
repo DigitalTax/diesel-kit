@@ -191,82 +191,187 @@ fn round_trip_database_model_rust_model_database() {
     );
 }
 
-#[test]
-fn pull_writes_a_baseline_that_migrate_records_without_changing_the_database() {
-    let Some(server) = server() else { return };
-    let mut db = server.db();
-    db.client.batch_execute(FIXTURE_SQL).unwrap();
+/// A pulled project in a temp dir, from the fixture database.
+struct Project {
+    dir: PathBuf,
+    migrations: PathBuf,
+    source: Db,
+    model: Model,
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn project(server: &Server) -> Project {
+    let mut source = server.db();
+    source.client.batch_execute(FIXTURE_SQL).unwrap();
     let dir = std::env::temp_dir().join(format!(
         "dk-pull-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::SeqCst)
     ));
-    let (schema_file, migrations) = (dir.join("src/schema_def.rs"), dir.join("migrations"));
-
+    let migrations = dir.join("migrations");
     let pulled = pull::pull(
-        &mut db.client,
-        &schema_file,
+        &mut source.client,
+        dir.join("src/schema_def.rs"),
         &migrations,
         &Options::default(),
     )
     .unwrap();
     assert_eq!(
-        std::fs::read_to_string(&schema_file).unwrap(),
+        std::fs::read_to_string(&pulled.schema_file).unwrap(),
         pull::to_rust(&pulled.model)
     );
     assert_eq!(pulled.baseline, migrations.join("0000_pull"));
     assert!(pulled.baseline.join("snapshot.json").is_file());
+    Project {
+        dir,
+        migrations,
+        source,
+        model: pulled.model,
+    }
+}
 
-    // never overwrites, never joins an existing history
+fn opts() -> migrate::Options {
+    migrate::Options::default()
+}
+
+#[test]
+fn pull_refuses_to_overwrite_or_join_a_history() {
+    let Some(server) = server() else { return };
+    let mut p = project(&server);
+    let schema_file = p.dir.join("src/schema_def.rs");
     assert!(matches!(
         pull::pull(
-            &mut db.client,
+            &mut p.source.client,
             &schema_file,
-            dir.join("other"),
+            p.dir.join("other"),
             &Options::default()
         ),
         Err(PullError::SchemaFileExists(_))
     ));
     assert!(matches!(
         pull::pull(
-            &mut db.client,
-            dir.join("again.rs"),
-            &migrations,
+            &mut p.source.client,
+            p.dir.join("again.rs"),
+            &p.migrations,
             &Options::default()
         ),
         Err(PullError::HasHistory(_))
     ));
+}
 
+#[test]
+fn a_fresh_database_gets_the_pulled_schema_from_migrate() {
+    let Some(server) = server() else { return };
+    let mut p = project(&server);
+    let mut fresh = server.db();
+    let report = migrate::migrate(&mut fresh.client, &p.migrations, &opts()).unwrap();
+    assert_eq!(report.applied.len(), 1);
+    assert_eq!(dump(&mut fresh.client), dump(&mut p.source.client));
+}
+
+#[test]
+fn check_passes_on_the_pulled_project() {
+    let Some(server) = server() else { return };
+    let p = project(&server);
+    let report = diesel_kit::check::check(
+        &server.config,
+        &p.migrations,
+        &p.model,
+        None,
+        &diesel_kit::check::Options::default(),
+    )
+    .unwrap();
+    assert!(report.is_ok(), "{:?}", report.failures);
+}
+
+#[test]
+fn mark_applied_records_the_baseline_without_running_it() {
+    let Some(server) = server() else { return };
+    let mut p = project(&server);
     // the model that was written generates nothing new
     assert!(
-        generate::generate(&migrations, "after_pull", &pulled.model, None)
+        generate::generate(&p.migrations, "after_pull", &p.model, None)
             .unwrap()
             .is_none()
     );
 
-    // migrate records the baseline and leaves the database as it was
-    let before = dump(&mut db.client);
-    let report =
-        migrate::migrate(&mut db.client, &migrations, &migrate::Options::default()).unwrap();
-    assert_eq!(report.applied.len(), 1);
-    assert_eq!(report.applied[0].name, "0000_pull");
-    assert_eq!(dump(&mut db.client), before);
+    let before = dump(&mut p.source.client);
+    migrate::mark_applied(&mut p.source.client, &p.migrations, "0000_pull").unwrap();
+    assert_eq!(dump(&mut p.source.client), before);
     assert!(
-        migrate::status(&mut db.client, &migrations)
+        migrate::migrate(&mut p.source.client, &p.migrations, &opts())
+            .unwrap()
+            .applied
+            .is_empty()
+    );
+    assert!(
+        migrate::status(&mut p.source.client, &p.migrations)
             .unwrap()
             .pending
             .is_empty()
     );
 
-    // and the next change is numbered after the baseline
-    let mut next = pulled.model.clone();
+    // the next change is numbered after the baseline and applies on top of it
+    let mut next = p.model.clone();
     next.schemas.push("extra".to_owned());
-    let made = generate::generate(&migrations, "add_extra", &next, None)
+    let made = generate::generate(&p.migrations, "add_extra", &next, None)
         .unwrap()
         .unwrap();
     assert!(made.path.ends_with("0001_add_extra"));
-    migrate::migrate(&mut db.client, &migrations, &migrate::Options::default()).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
+    let report = migrate::migrate(&mut p.source.client, &p.migrations, &opts()).unwrap();
+    assert_eq!(report.applied.len(), 1);
+    assert_eq!(report.applied[0].name, "0001_add_extra");
+}
+
+#[test]
+fn mark_applied_errors_are_typed_and_release_the_lock() {
+    use migrate::MigrateError;
+    let Some(server) = server() else { return };
+    let mut p = project(&server);
+    let mut db = server.db();
+    let m = &p.migrations;
+
+    assert!(matches!(
+        migrate::mark_applied(&mut db.client, m, "0007_nope"),
+        Err(MigrateError::NotFound { .. })
+    ));
+
+    // an earlier migration that is not recorded
+    let mut next = p.model.clone();
+    next.schemas.push("extra".to_owned());
+    generate::generate(m, "add_extra", &next, None)
+        .unwrap()
+        .unwrap();
+    match migrate::mark_applied(&mut db.client, m, "0001_add_extra") {
+        Err(MigrateError::EarlierUnapplied { unapplied, .. }) => {
+            assert_eq!(unapplied, ["0000_pull"]);
+        }
+        other => panic!("{other:?}"),
+    }
+
+    migrate::mark_applied(&mut db.client, m, "0000_pull").unwrap();
+    assert!(matches!(
+        migrate::mark_applied(&mut db.client, m, "0000_pull"),
+        Err(MigrateError::AlreadyApplied { .. })
+    ));
+
+    // every failure left the advisory lock free: another session can take it
+    let free: bool = p
+        .source
+        .client
+        .query_one("SELECT pg_try_advisory_lock($1)", &[&migrate::LOCK_KEY])
+        .unwrap()
+        .get(0);
+    assert!(free);
+    let _ = p
+        .source
+        .client
+        .execute("SELECT pg_advisory_unlock($1)", &[&migrate::LOCK_KEY]);
 }
 
 #[test]

@@ -89,6 +89,23 @@ pub enum MigrateError {
         /// 1-based line of the statement.
         line: usize,
     },
+    /// [`mark_applied`] was asked for a migration that is already recorded.
+    AlreadyApplied {
+        /// The migration.
+        name: String,
+    },
+    /// [`mark_applied`] was asked for a migration that has no folder with a `migration.sql`.
+    NotFound {
+        /// The migration.
+        name: String,
+    },
+    /// [`mark_applied`]: migrations ordered before this one are not recorded, so recording it would skip them.
+    EarlierUnapplied {
+        /// The migration.
+        name: String,
+        /// The earlier migrations that are not recorded, in folder order.
+        unapplied: Vec<String>,
+    },
     /// A `no-transaction` migration failed midway: some of its statements may have run and it has no row.
     /// It must be idempotent so that running it again finishes the job.
     PartiallyApplied {
@@ -118,6 +135,17 @@ impl fmt::Display for MigrateError {
             Self::Missing { name } => {
                 write!(f, "migration {name} is applied but its folder is missing")
             }
+            Self::AlreadyApplied { name } => {
+                write!(f, "migration {name} is already recorded as applied")
+            }
+            Self::NotFound { name } => {
+                write!(f, "migration {name} has no folder with a migration.sql")
+            }
+            Self::EarlierUnapplied { name, unapplied } => write!(
+                f,
+                "cannot record {name}: earlier migrations are not recorded: {}",
+                unapplied.join(", ")
+            ),
             Self::TransactionControl { name, line } => write!(
                 f,
                 "migration {name}, line {line}: transaction-control statements (BEGIN, COMMIT, ROLLBACK...) are not \
@@ -273,6 +301,68 @@ pub fn migrate(
     result
 }
 
+/// Records `name` as applied **without running it**, for a database that already has what the migration creates
+/// (the one a baseline was pulled from, staging, production). Takes the same advisory lock as [`migrate`], creates
+/// `diesel_kit.migrations` if missing and stores the file's sha256 with duration 0. It does not check that the
+/// database matches the migration: compare it yourself (`check` with a `target`, or a catalog diff).
+///
+/// # Errors
+/// [`MigrateError::NotFound`] (no such folder), [`MigrateError::AlreadyApplied`],
+/// [`MigrateError::EarlierUnapplied`] (an older migration is not recorded), the checks of [`migrate`]
+/// (`Edited` / `Missing`), and database errors. The lock is released on every path.
+pub fn mark_applied(
+    client: &mut Client,
+    dir: impl AsRef<Path>,
+    name: &str,
+) -> Result<(), MigrateError> {
+    let files = read_files(dir.as_ref())?;
+    let session = session_settings(client)?;
+    client
+        .batch_execute("SET lock_timeout = 0")
+        .map_err(|e| db(None, &e))?;
+    client
+        .execute("SELECT pg_advisory_lock($1)", &[&LOCK_KEY])
+        .map_err(|e| db(None, &e))?;
+    let result = record(client, &files, name);
+    let _ = client.execute("SELECT pg_advisory_unlock($1)", &[&LOCK_KEY]);
+    let _ = restore(client, &session);
+    result
+}
+
+fn record(client: &mut Client, files: &[File], name: &str) -> Result<(), MigrateError> {
+    client
+        .batch_execute(CREATE_TABLE)
+        .map_err(|e| db(None, &e))?;
+    let applied = applied_rows(client)?;
+    pending(files, &applied)?;
+    let Some(position) = files.iter().position(|f| f.name == name) else {
+        return Err(MigrateError::NotFound {
+            name: name.to_owned(),
+        });
+    };
+    if applied.contains_key(name) {
+        return Err(MigrateError::AlreadyApplied {
+            name: name.to_owned(),
+        });
+    }
+    let unapplied: Vec<String> = files[..position]
+        .iter()
+        .filter(|f| !applied.contains_key(&f.name))
+        .map(|f| f.name.clone())
+        .collect();
+    if !unapplied.is_empty() {
+        return Err(MigrateError::EarlierUnapplied {
+            name: name.to_owned(),
+            unapplied,
+        });
+    }
+    let file = &files[position];
+    client
+        .execute(INSERT, &[&file.name, &file.sha256, &0_i64])
+        .map_err(|e| db(Some(name), &e))?;
+    Ok(())
+}
+
 type Session = Vec<(String, String)>;
 
 fn session_settings(client: &mut Client) -> Result<Session, MigrateError> {
@@ -305,15 +395,7 @@ fn locked(
     session: &Session,
 ) -> Result<Report, MigrateError> {
     client
-        .batch_execute(
-            "CREATE SCHEMA IF NOT EXISTS diesel_kit;
-             CREATE TABLE IF NOT EXISTS diesel_kit.migrations (
-                 name text PRIMARY KEY,
-                 sha256 text NOT NULL,
-                 applied_at timestamptz NOT NULL DEFAULT now(),
-                 duration_ms bigint NOT NULL
-             )",
-        )
+        .batch_execute(CREATE_TABLE)
         .map_err(|e| db(None, &e))?;
     let applied = applied_rows(client)?;
     let mut report = Report::default();
@@ -344,6 +426,14 @@ fn locked(
     }
     Ok(report)
 }
+
+const CREATE_TABLE: &str = "CREATE SCHEMA IF NOT EXISTS diesel_kit;
+             CREATE TABLE IF NOT EXISTS diesel_kit.migrations (
+                 name text PRIMARY KEY,
+                 sha256 text NOT NULL,
+                 applied_at timestamptz NOT NULL DEFAULT now(),
+                 duration_ms bigint NOT NULL
+             )";
 
 const INSERT: &str =
     "INSERT INTO diesel_kit.migrations (name, sha256, duration_ms) VALUES ($1, $2, $3)";

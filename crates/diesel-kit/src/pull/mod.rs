@@ -28,13 +28,13 @@ pub use rust::to_rust;
 /// The folder [`pull`] writes inside the migrations folder.
 pub const BASELINE_FOLDER: &str = "0000_pull";
 
-/// The baseline's `migration.sql`: no statement, so `migrate` records it as applied and changes nothing in the
-/// database it was pulled from.
-pub const BASELINE_SQL: &str = "\
--- Baseline written by `diesel-kit pull`: the schema of the database this project started from.
--- It has no statements on purpose: `migrate` records it as applied and runs nothing, so the database it was pulled
--- from is left as it is. snapshot.json next to it is the state that `generate` diffs the next change against.
+/// The comment that opens the baseline's `migration.sql`; the statements that create the schema follow it.
+pub const BASELINE_HEADER: &str = "\
+-- Baseline written by `diesel-kit pull`: creates the schema of the database this project started from.
+-- A fresh database gets it from `migrate`. A database that already has this schema (the one pulled from, staging,
+-- production) must not run it: record it once with `migrate::mark_applied(.., \"0000_pull\")`.
 -- Do not edit it: an applied migration whose file changed is an error.
+
 ";
 
 /// Options of [`introspect`] and [`pull`].
@@ -137,7 +137,7 @@ fn io(path: &Path, e: &std::io::Error) -> PullError {
 }
 
 /// Reads the database and writes `schema_file` (Rust, see [`to_rust`]) and `<migrations_dir>/0000_pull/` with the
-/// baseline `snapshot.json` and a `migration.sql` without statements ([`BASELINE_SQL`]).
+/// baseline `snapshot.json` and a `migration.sql` that creates the schema ([`BASELINE_HEADER`]).
 ///
 /// Refuses to start when `schema_file` exists or `migrations_dir` has entries, and validates the model before writing
 /// anything.
@@ -165,7 +165,13 @@ pub fn pull(
     }
     let model = introspect(client, options)?;
     model.validate().map_err(PullError::Invalid)?;
-    let snapshot = Snapshot::new(&model, None)?;
+    // The migration that creates the whole schema from empty, as `generate` would write it.
+    let planned =
+        crate::generate::plan(None, &model, None).map_err(|e| PullError::Io(e.to_string()))?;
+    let (snapshot, statements) = match planned {
+        Some(m) => (m.snapshot, m.sql),
+        None => (Snapshot::new(&model, None)?, String::new()),
+    };
     let source = to_rust(&model);
 
     if let Some(parent) = schema_file.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -174,7 +180,7 @@ pub fn pull(
     let baseline = dir.join(BASELINE_FOLDER);
     std::fs::create_dir_all(&baseline).map_err(|e| io(&baseline, &e))?;
     let sql = baseline.join(crate::generate::MIGRATION_FILE_NAME);
-    std::fs::write(&sql, BASELINE_SQL).map_err(|e| io(&sql, &e))?;
+    std::fs::write(&sql, format!("{BASELINE_HEADER}{statements}")).map_err(|e| io(&sql, &e))?;
     snapshot.write(baseline.join(SNAPSHOT_FILE_NAME))?;
     std::fs::write(schema_file, source).map_err(|e| io(schema_file, &e))?;
     Ok(Pulled {
