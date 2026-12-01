@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use squawk_lexer::{TokenKind, tokenize};
+use squawk_lexer::{LiteralKind, TokenKind, tokenize};
 use squawk_linter::{Linter, LinterSettings, Rule};
 use squawk_syntax::SourceFile;
 
@@ -410,12 +410,77 @@ fn parse_allow(
 /// The directive that opts a migration out of its transaction (see `docs/migrate.md`).
 const NO_TRANSACTION: &str = "no-transaction";
 
-/// Whether the first non-blank line of `sql` is the `-- diesel-kit: no-transaction` directive.
-pub(crate) fn has_no_transaction(sql: &str) -> bool {
+/// Strips a leading BOM and turns a lone `\r` into `\n` (same length, so offsets stay valid): `\r`, `\n` and `\r\n` all
+/// end a line, as in PostgreSQL.
+fn normalize(sql: &str) -> String {
     let sql = sql.strip_prefix('\u{feff}').unwrap_or(sql);
-    sql.lines()
-        .find(|l| !l.trim().is_empty())
-        .and_then(|l| l.trim().strip_prefix("--"))
+    let mut out = String::with_capacity(sql.len());
+    let mut chars = sql.chars().peekable();
+    while let Some(c) = chars.next() {
+        out.push(if c == '\r' && chars.peek() != Some(&'\n') {
+            '\n'
+        } else {
+            c
+        });
+    }
+    out
+}
+
+/// Tokens of `sql` (offsets into it). The lexer ends an `E'..'` string at `\'`; PostgreSQL does not, so those are
+/// re-scanned here and lexing resumes after the real end.
+fn lex(sql: &str) -> Vec<Tok<'_>> {
+    let mut toks = Vec::new();
+    let mut at = 0;
+    'resume: loop {
+        for t in tokenize(&sql[at..]) {
+            let end = at + t.len as usize;
+            if let TokenKind::Literal {
+                kind: LiteralKind::EscStr { .. },
+            } = t.kind
+            {
+                let (terminated, real) = real_end(&sql[at..]);
+                if real != end - at {
+                    toks.push(Tok {
+                        kind: TokenKind::Literal {
+                            kind: LiteralKind::EscStr { terminated },
+                        },
+                        start: at,
+                        text: &sql[at..at + real],
+                    });
+                    at += real;
+                    continue 'resume;
+                }
+            }
+            toks.push(Tok {
+                kind: t.kind,
+                start: at,
+                text: &sql[at..end],
+            });
+            at = end;
+        }
+        return toks;
+    }
+}
+
+/// `(terminated, end offset)` of the `E'..'` string starting at the beginning of `s`.
+fn real_end(s: &str) -> (bool, usize) {
+    let b = s.as_bytes();
+    let mut i = 2; // `E'`
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 2,
+            b'\'' if b.get(i + 1) == Some(&b'\'') => i += 2,
+            b'\'' => return (true, i + 1),
+            _ => i += 1,
+        }
+    }
+    (false, s.len())
+}
+
+/// The directive in one `--` comment.
+fn is_no_transaction(comment: &str) -> bool {
+    comment
+        .strip_prefix("--")
         .and_then(|b| b.trim_start().split_once(':'))
         .is_some_and(|(n, r)| {
             n.trim_end().eq_ignore_ascii_case(PREFIX)
@@ -423,23 +488,59 @@ pub(crate) fn has_no_transaction(sql: &str) -> bool {
         })
 }
 
-/// The statements of `sql`, split at top-level `;` with the lexer (strings, dollar quotes and comments never split).
+/// Whether the first thing in `sql` (after blanks and a BOM) is the `-- diesel-kit: no-transaction` directive.
+pub(crate) fn has_no_transaction(sql: &str) -> bool {
+    let norm = normalize(sql);
+    lex(&norm)
+        .iter()
+        .find(|t| t.kind != TokenKind::Whitespace)
+        .is_some_and(|t| t.kind == TokenKind::LineComment && is_no_transaction(t.text.trim_end()))
+}
+
+/// The statements of `sql` (without a BOM), split at top-level `;` with the lexer: strings (also `E'..\'..'`),
+/// dollar quotes, quoted names and comments never split.
 pub(crate) fn split_statements(sql: &str) -> Vec<String> {
-    let mut toks = Vec::new();
-    let mut at = 0;
-    for t in tokenize(sql) {
-        let end = at + t.len as usize;
-        toks.push(Tok {
-            kind: t.kind,
-            start: at,
-            text: &sql[at..end],
-        });
-        at = end;
-    }
-    statements(&toks)
+    let sql = sql.strip_prefix('\u{feff}').unwrap_or(sql);
+    let norm = normalize(sql);
+    statements(&lex(&norm))
         .iter()
         .map(|s| sql[s.start..s.end].to_owned())
         .collect()
+}
+
+/// The 1-based line and the statement of the first transaction-control statement in `sql` (`BEGIN`, `START
+/// TRANSACTION`, `COMMIT`, `END`, `ROLLBACK`, `ABORT`, `PREPARE TRANSACTION`, `COMMIT/ROLLBACK PREPARED`;
+/// `SAVEPOINT`, `RELEASE` and `ROLLBACK TO` are not).
+pub(crate) fn transaction_control(sql: &str) -> Option<(usize, String)> {
+    let norm = normalize(sql);
+    let toks = lex(&norm);
+    for s in statements(&toks) {
+        let words: Vec<String> = toks[s.first..]
+            .iter()
+            .filter(|t| !t.trivia() && t.kind == TokenKind::Ident)
+            .take(3)
+            .map(|t| t.text.to_ascii_lowercase())
+            .collect();
+        // the statement's own first token must be that first word (not a quoted name or a literal)
+        if toks[s.first].kind != TokenKind::Ident {
+            continue;
+        }
+        let w = |i: usize| words.get(i).map_or("", String::as_str);
+        let control = match w(0) {
+            "begin" | "commit" | "end" | "abort" => true,
+            "start" | "prepare" => w(1) == "transaction",
+            "rollback" => {
+                let k = usize::from(matches!(w(1), "work" | "transaction")) + 1;
+                w(k) != "to"
+            }
+            _ => false,
+        };
+        if control {
+            let line = norm[..s.start].matches('\n').count() + 1;
+            return Some((line, norm[s.start..s.end].to_owned()));
+        }
+    }
+    None
 }
 
 /// Lints the SQL of one migration.
@@ -458,30 +559,8 @@ pub(crate) fn split_statements(sql: &str) -> Vec<String> {
 pub fn lint_sql(sql: &str) -> Result<Report, LintError> {
     // Same-length rewrites, so every offset stays valid: a lone `\r` becomes `\n`, and squawk's own `squawk-ignore`
     // comments are defused so that only `diesel-kit: allow` acknowledges.
-    let sql = sql.strip_prefix('\u{feff}').unwrap_or(sql);
-    let norm = {
-        let mut out = String::with_capacity(sql.len());
-        let mut chars = sql.chars().peekable();
-        while let Some(c) = chars.next() {
-            out.push(if c == '\r' && chars.peek() != Some(&'\n') {
-                '\n'
-            } else {
-                c
-            });
-        }
-        out.replace("squawk-ignore", "squawk_ignore")
-    };
-    let mut toks = Vec::new();
-    let mut at = 0;
-    for t in tokenize(&norm) {
-        let end = at + t.len as usize;
-        toks.push(Tok {
-            kind: t.kind,
-            start: at,
-            text: &norm[at..end],
-        });
-        at = end;
-    }
+    let norm = normalize(sql).replace("squawk-ignore", "squawk_ignore");
+    let toks = lex(&norm);
     let line_starts: Vec<usize> = std::iter::once(0)
         .chain(norm.match_indices('\n').map(|(i, _)| i + 1))
         .collect();
@@ -657,7 +736,7 @@ pub struct MigrationReport {
 /// An unreadable folder or file, or a migration with a malformed `allow` comment ([`LintError::InFile`] names it).
 pub fn lint_migrations(dir: impl AsRef<Path>) -> Result<Vec<MigrationReport>, LintError> {
     let io = |p: &Path, e: &std::io::Error| LintError::Io(format!("{}: {e}", p.display()));
-    list_migrations(dir.as_ref())?
+    list_migrations(dir.as_ref(), false)?
         .into_iter()
         .map(|(_, file)| {
             let sql = std::fs::read_to_string(&file).map_err(|e| io(&file, &e))?;
@@ -673,7 +752,10 @@ pub fn lint_migrations(dir: impl AsRef<Path>) -> Result<Vec<MigrationReport>, Li
 }
 
 /// `(folder name, migration.sql)` of every `<dir>/<NNNN>_<name>/migration.sql`, in numeric folder order.
-pub(crate) fn list_migrations(dir: &Path) -> Result<Vec<(String, PathBuf)>, LintError> {
+pub(crate) fn list_migrations(
+    dir: &Path,
+    require_file: bool,
+) -> Result<Vec<(String, PathBuf)>, LintError> {
     let io = |p: &Path, e: &std::io::Error| LintError::Io(format!("{}: {e}", p.display()));
     let mut files = Vec::new();
     for entry in std::fs::read_dir(dir).map_err(|e| io(dir, &e))? {
@@ -686,6 +768,11 @@ pub(crate) fn list_migrations(dir: &Path) -> Result<Vec<(String, PathBuf)>, Lint
             continue;
         }
         let path = entry.path().join("migration.sql");
+        if require_file && !path.is_file() && entry.path().is_dir() {
+            return Err(LintError::Io(format!(
+                "{name}: migration.sql is missing or not a regular file"
+            )));
+        }
         if path.is_file() {
             // numeric order without a parse that could overflow: fewer digits (after leading zeros) come first
             let digits = number.trim_start_matches('0').to_owned();

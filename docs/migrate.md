@@ -35,6 +35,25 @@ Session advisory lock `pg_advisory_lock(0x6469657365_6c6b74)` (`migrate::LOCK_KE
 before the table is read and released at the end, also on error. A second runner waits (the session `lock_timeout`
 is set to 0 while it waits), then finds nothing pending.
 
+## Files
+
+- `migration.sql` must be UTF-8 (anything else is `MigrateError::Io`). A leading BOM is stripped before executing; the
+  stored sha256 covers the raw bytes, BOM included.
+- A `<NNNN>_<name>` folder without a regular `migration.sql` is an error (`Io`, naming it) in `migrate` and `status`.
+  Plain files and other names are ignored.
+- Transaction-control statements (`BEGIN`, `START TRANSACTION`, `COMMIT`, `END`, `ROLLBACK`, `ABORT`,
+  `PREPARE TRANSACTION`, `COMMIT/ROLLBACK PREPARED`) are rejected in every pending migration, before anything runs:
+  `MigrateError::TransactionControl { name, line }`. `SAVEPOINT`, `RELEASE` and `ROLLBACK TO` are fine. Detection is
+  lexer-based, so text inside strings, comments and `$$` bodies does not count.
+- Nothing guards against a migration that truncates or drops `diesel_kit.migrations`; don't.
+
+## Session state
+
+Before the first migration the caller's session-level settings (`pg_settings` with source `session`) are saved. After
+every migration, successful or not, and at the end, `migrate` runs `RESET ALL` and re-applies them. So a session-level
+`SET` in a migration (`search_path`, `role`...) does not carry over to the next one or to the caller: put it at the top
+of each file that needs it (or use `SET LOCAL`).
+
 ## Transactions
 
 Each migration runs in its own transaction, with `SET LOCAL lock_timeout`, and its row is inserted in the same
@@ -45,14 +64,14 @@ transaction: a failure rolls back both. Migrations applied before the failing on
 
 For statements PostgreSQL refuses inside a transaction (`CREATE INDEX CONCURRENTLY`), put this comment as the first
 non-blank line of `migration.sql` (anywhere else it is a lint `BadComment`). The statements then run one by one
-(split with the same lexer as the linter, so `;` in strings and `$$` bodies is safe), outside a transaction, with a
+(split with the same lexer as the linter, so `;` in strings, `E'..\'..'` strings and `$$` bodies is safe), outside a transaction, with a
 session `lock_timeout` that is restored afterwards. The row is inserted only after all of them succeed. If one fails
-the migration may be partially applied and has no row: `MigrateError::PartiallyApplied` says so. Write these
+the migration may be partially applied and has no row (the same if recording the row fails): `MigrateError::PartiallyApplied` says so. Write these
 migrations to be idempotent (`CREATE INDEX CONCURRENTLY IF NOT EXISTS`) and drop the `INVALID` index a failed
 `CONCURRENTLY` leaves behind before running it again.
 
 ## `lock_timeout`
 
-`Options::lock_timeout` (default 5 s, `Duration::ZERO` disables it) applies to every statement of every migration: a
+`Options::lock_timeout` (default 5 s; only `Duration::ZERO` disables it, any smaller non-zero value rounds up to 1 ms, and values above PostgreSQL's maximum, `i32::MAX` ms, are clamped to it) applies to every statement of every migration: a
 migration that waits longer for a lock fails with SQLSTATE `55P03` instead of queueing the application's queries
 behind it. The failed migration is rolled back; run again when the lock is free.

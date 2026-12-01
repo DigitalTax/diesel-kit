@@ -292,10 +292,6 @@ fn entries_that_are_not_migrations_are_ignored() {
     db.write("0x10_hex", boom);
     db.write("1e3_exp", boom);
     db.write("٣_arabic_digit", boom);
-    std::fs::create_dir_all(db.dir.join("0006_no_file")).unwrap();
-    std::fs::create_dir_all(db.dir.join("0007_dir_named_like_file/migration.sql")).unwrap();
-    std::fs::create_dir_all(db.dir.join("0008_other")).unwrap();
-    std::fs::write(db.dir.join("0008_other/up.sql"), boom).unwrap();
     db.write("0009_real", "CREATE TABLE real_one ();");
     assert_eq!(
         status(&mut db.client(), &db.dir).unwrap().pending,
@@ -713,14 +709,38 @@ fn migration_with_its_own_rollback_is_not_recorded_as_applied_with_its_work_undo
 }
 
 #[test]
-fn begin_and_commit_inside_a_successful_migration_still_record_it_once() {
+fn begin_and_commit_inside_a_migration_are_rejected_before_anything_runs() {
     let Some(db) = db() else { return };
-    db.write("0001_a", "BEGIN;\nCREATE TABLE a ();\nCOMMIT;");
-    db.write("0002_b", "CREATE TABLE b ();");
-    let r = run(&db).unwrap();
-    assert_eq!(r, ["0001_a", "0002_b"]);
-    assert_eq!(db.applied(), ["0001_a", "0002_b"]);
-    assert!(db.exists("a") && db.exists("b"));
+    db.write("0001_a", "CREATE TABLE a ();");
+    db.write(
+        "0002_b",
+        "CREATE TABLE b ();\nBEGIN;\nCREATE TABLE c ();\nCOMMIT;",
+    );
+    let r = run(&db).unwrap_err();
+    assert_eq!(
+        r,
+        MigrateError::TransactionControl {
+            name: "0002_b".into(),
+            line: 2
+        }
+    );
+    assert!(db.applied().is_empty() && !db.exists("a") && !db.exists("b"));
+}
+
+#[test]
+fn folders_without_a_regular_migration_sql_are_errors() {
+    let Some(db) = db() else { return };
+    db.write("0001_a", "CREATE TABLE a ();");
+    std::fs::create_dir_all(db.dir.join("0002_no_file")).unwrap();
+    assert!(matches!(run(&db), Err(MigrateError::Io(m)) if m.contains("0002_no_file")));
+    assert!(matches!(
+        status(&mut db.client(), &db.dir),
+        Err(MigrateError::Io(_))
+    ));
+    std::fs::remove_dir_all(db.dir.join("0002_no_file")).unwrap();
+    std::fs::create_dir_all(db.dir.join("0002_dir/migration.sql")).unwrap();
+    assert!(matches!(run(&db), Err(MigrateError::Io(_))));
+    assert!(!db.exists("a"));
 }
 
 #[test]
@@ -1006,15 +1026,16 @@ fn sub_millisecond_lock_timeout_does_not_silently_disable_it() {
         .batch_execute("BEGIN; LOCK TABLE a IN ACCESS EXCLUSIVE MODE")
         .unwrap();
     let start = Instant::now();
-    let r = std::thread::scope(|s| {
+    let (r, took) = std::thread::scope(|s| {
         let h = s.spawn(|| {
-            run_with(
+            let r = run_with(
                 &db,
                 &db.dir,
                 &Options {
                     lock_timeout: Duration::from_micros(500),
                 },
-            )
+            );
+            (r, start.elapsed())
         });
         std::thread::sleep(Duration::from_secs(3));
         holder.batch_execute("ROLLBACK").unwrap();
@@ -1022,9 +1043,8 @@ fn sub_millisecond_lock_timeout_does_not_silently_disable_it() {
     });
     // contract: only Duration::ZERO disables lock_timeout; 500µs is rounded to 0 ms and the migration waited for the lock
     assert!(
-        start.elapsed() < Duration::from_millis(2500) && r.is_err(),
-        "waited {:?}: {r:?}",
-        start.elapsed()
+        took < Duration::from_millis(2500) && r.is_err(),
+        "waited {took:?}: {r:?}"
     );
 }
 

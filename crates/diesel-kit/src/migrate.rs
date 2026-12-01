@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use postgres::Client;
 use sha2::{Digest, Sha256};
 
-use crate::lint::{has_no_transaction, list_migrations, split_statements};
+use crate::lint::{has_no_transaction, list_migrations, split_statements, transaction_control};
 
 /// Key of the session advisory lock that serializes runners (the ASCII bytes of `dieselkt`).
 pub const LOCK_KEY: i64 = 0x6469_6573_656c_6b74;
@@ -81,6 +81,14 @@ pub enum MigrateError {
         /// The migration.
         name: String,
     },
+    /// A pending migration contains a transaction-control statement (`BEGIN`, `COMMIT`, `ROLLBACK`, ...). Nothing
+    /// was applied.
+    TransactionControl {
+        /// The migration.
+        name: String,
+        /// 1-based line of the statement.
+        line: usize,
+    },
     /// A `no-transaction` migration failed midway: some of its statements may have run and it has no row.
     /// It must be idempotent so that running it again finishes the job.
     PartiallyApplied {
@@ -110,6 +118,11 @@ impl fmt::Display for MigrateError {
             Self::Missing { name } => {
                 write!(f, "migration {name} is applied but its folder is missing")
             }
+            Self::TransactionControl { name, line } => write!(
+                f,
+                "migration {name}, line {line}: transaction-control statements (BEGIN, COMMIT, ROLLBACK...) are not \
+                 allowed: migrate owns the transaction"
+            ),
             Self::PartiallyApplied { name, message, .. } => write!(
                 f,
                 "migration {name} (no-transaction) failed and may be partially applied: {message}; it must be \
@@ -144,6 +157,13 @@ struct File {
     sha256: String,
 }
 
+impl File {
+    /// What is executed: the file without its BOM (the hash covers the raw bytes).
+    fn body(&self) -> &str {
+        self.sql.strip_prefix('\u{feff}').unwrap_or(&self.sql)
+    }
+}
+
 fn sha256_hex(sql: &str) -> String {
     Sha256::digest(sql.as_bytes())
         .iter()
@@ -153,7 +173,7 @@ fn sha256_hex(sql: &str) -> String {
 }
 
 fn read_files(dir: &Path) -> Result<Vec<File>, MigrateError> {
-    list_migrations(dir)
+    list_migrations(dir, true)
         .map_err(|e| MigrateError::Io(e.to_string()))?
         .into_iter()
         .map(|(name, path)| {
@@ -238,10 +258,7 @@ pub fn migrate(
     options: &Options,
 ) -> Result<Report, MigrateError> {
     let files = read_files(dir.as_ref())?;
-    let previous: String = client
-        .query_one("SELECT current_setting('lock_timeout')", &[])
-        .map_err(|e| db(None, &e))?
-        .get(0);
+    let session = session_settings(client)?;
     // Waiting for the other runner must not be cut short by a session `lock_timeout`.
     client
         .batch_execute("SET lock_timeout = 0")
@@ -249,14 +266,44 @@ pub fn migrate(
     client
         .execute("SELECT pg_advisory_lock($1)", &[&LOCK_KEY])
         .map_err(|e| db(None, &e))?;
-    let result = locked(client, &files, options);
+    let result = locked(client, &files, options, &session);
     // Best effort: when the connection is gone the lock went with the session.
     let _ = client.execute("SELECT pg_advisory_unlock($1)", &[&LOCK_KEY]);
-    let _ = client.execute("SELECT set_config('lock_timeout', $1, false)", &[&previous]);
+    let _ = restore(client, &session);
     result
 }
 
-fn locked(client: &mut Client, files: &[File], options: &Options) -> Result<Report, MigrateError> {
+type Session = Vec<(String, String)>;
+
+fn session_settings(client: &mut Client) -> Result<Session, MigrateError> {
+    let rows = client
+        .query(
+            "SELECT name, setting FROM pg_settings WHERE source = 'session'",
+            &[],
+        )
+        .map_err(|e| db(None, &e))?;
+    Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
+}
+
+/// Back to the caller's session: `RESET ALL`, then their own session-level settings.
+fn restore(client: &mut Client, session: &Session) -> Result<(), MigrateError> {
+    client
+        .batch_execute("RESET ALL")
+        .map_err(|e| db(None, &e))?;
+    for (name, value) in session {
+        client
+            .execute("SELECT set_config($1, $2, false)", &[name, value])
+            .map_err(|e| db(None, &e))?;
+    }
+    Ok(())
+}
+
+fn locked(
+    client: &mut Client,
+    files: &[File],
+    options: &Options,
+    session: &Session,
+) -> Result<Report, MigrateError> {
     client
         .batch_execute(
             "CREATE SCHEMA IF NOT EXISTS diesel_kit;
@@ -270,12 +317,26 @@ fn locked(client: &mut Client, files: &[File], options: &Options) -> Result<Repo
         .map_err(|e| db(None, &e))?;
     let applied = applied_rows(client)?;
     let mut report = Report::default();
-    for file in pending(files, &applied)? {
-        let duration = if has_no_transaction(&file.sql) {
-            apply_without_transaction(client, file, options)?
+    let todo = pending(files, &applied)?;
+    for file in &todo {
+        if let Some((line, _)) = transaction_control(file.body()) {
+            return Err(MigrateError::TransactionControl {
+                name: file.name.clone(),
+                line,
+            });
+        }
+    }
+    restore(client, session)?;
+    for file in todo {
+        let applied = if has_no_transaction(&file.sql) {
+            apply_without_transaction(client, file, options)
         } else {
-            apply_in_transaction(client, file, options)?
+            apply_in_transaction(client, file, options)
         };
+        // each migration starts from the caller's session, whatever the previous one did
+        let restored = restore(client, session);
+        let duration = applied?;
+        restored?;
         report.applied.push(Applied {
             name: file.name.clone(),
             duration,
@@ -286,6 +347,15 @@ fn locked(client: &mut Client, files: &[File], options: &Options) -> Result<Repo
 
 const INSERT: &str =
     "INSERT INTO diesel_kit.migrations (name, sha256, duration_ms) VALUES ($1, $2, $3)";
+
+/// `lock_timeout` in ms: only zero disables it, anything smaller than 1 ms rounds up, the maximum is PostgreSQL's.
+fn lock_timeout_ms(d: Duration) -> u128 {
+    if d.is_zero() {
+        0
+    } else {
+        d.as_millis().clamp(1, u128::from(u32::MAX >> 1))
+    }
+}
 
 fn millis(d: Duration) -> i64 {
     i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
@@ -300,11 +370,11 @@ fn apply_in_transaction(
     let mut tx = client.transaction().map_err(|e| db(name, &e))?;
     tx.batch_execute(&format!(
         "SET LOCAL lock_timeout = {}",
-        options.lock_timeout.as_millis()
+        lock_timeout_ms(options.lock_timeout)
     ))
     .map_err(|e| db(name, &e))?;
     let start = Instant::now();
-    tx.batch_execute(&file.sql).map_err(|e| db(name, &e))?;
+    tx.batch_execute(file.body()).map_err(|e| db(name, &e))?;
     let duration = start.elapsed();
     tx.execute(INSERT, &[&file.name, &file.sha256, &millis(duration)])
         .map_err(|e| db(name, &e))?;
@@ -318,34 +388,27 @@ fn apply_without_transaction(
     options: &Options,
 ) -> Result<Duration, MigrateError> {
     let name = Some(file.name.as_str());
-    let previous: String = client
-        .query_one("SELECT current_setting('lock_timeout')", &[])
-        .map_err(|e| db(name, &e))?
-        .get(0);
     client
         .batch_execute(&format!(
             "SET lock_timeout = {}",
-            options.lock_timeout.as_millis()
+            lock_timeout_ms(options.lock_timeout)
         ))
         .map_err(|e| db(name, &e))?;
-    let start = Instant::now();
-    let ran = split_statements(&file.sql)
-        .iter()
-        .try_for_each(|s| client.batch_execute(s));
-    let duration = start.elapsed();
-    // restore even after a failure (a failed statement outside a transaction leaves the session usable)
-    let restored = client.execute("SELECT set_config('lock_timeout', $1, false)", &[&previous]);
-    if let Err(e) = ran {
-        let (sqlstate, message) = parts(&e);
-        return Err(MigrateError::PartiallyApplied {
+    let partial = |e: &postgres::Error| {
+        let (sqlstate, message) = parts(e);
+        MigrateError::PartiallyApplied {
             name: file.name.clone(),
             sqlstate,
             message,
-        });
+        }
+    };
+    let start = Instant::now();
+    for statement in split_statements(file.body()) {
+        client.batch_execute(&statement).map_err(|e| partial(&e))?;
     }
-    restored.map_err(|e| db(name, &e))?;
+    let duration = start.elapsed();
     client
         .execute(INSERT, &[&file.name, &file.sha256, &millis(duration)])
-        .map_err(|e| db(name, &e))?;
+        .map_err(|e| partial(&e))?;
     Ok(duration)
 }

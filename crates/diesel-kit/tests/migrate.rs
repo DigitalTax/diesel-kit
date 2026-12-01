@@ -392,3 +392,56 @@ fn lock_timeout_also_applies_without_a_transaction() {
     }
     assert_eq!(db.applied(), ["0001_a"]);
 }
+
+#[test]
+fn transaction_control_statements_are_rejected_but_savepoints_and_lookalikes_are_not() {
+    let Some(db) = db() else { return };
+    for bad in [
+        "BEGIN",
+        "start transaction",
+        "COMMIT",
+        "end",
+        "ROLLBACK",
+        "abort",
+        "PREPARE TRANSACTION 'x'",
+        "COMMIT PREPARED 'x'",
+        "ROLLBACK PREPARED 'x'",
+    ] {
+        db.write("0001_a", &format!("SELECT 1;\n{bad};"));
+        assert_eq!(
+            run(&db).unwrap_err(),
+            MigrateError::TransactionControl {
+                name: "0001_a".into(),
+                line: 2
+            },
+            "{bad}"
+        );
+    }
+    db.write(
+        "0001_a",
+        "SAVEPOINT s;\nSELECT 'BEGIN;COMMIT';\nROLLBACK TO SAVEPOINT s;\nRELEASE s;\n\
+         DO $$ BEGIN PERFORM 1; END $$;\nPREPARE p AS SELECT 1;\nSELECT 1 AS \"commit\";",
+    );
+    assert_eq!(run(&db).unwrap(), ["0001_a"]);
+}
+
+#[test]
+fn caller_session_settings_survive_a_run() {
+    let Some(db) = db() else { return };
+    db.write(
+        "0001_a",
+        "SET work_mem = '64MB';\nSET statement_timeout = 1234;",
+    );
+    db.write("0002_b", "CREATE TABLE b ();");
+    let mut c = db.client();
+    c.batch_execute("SET application_name = 'mine'; SET lock_timeout = '7s'")
+        .unwrap();
+    migrate(&mut c, &db.dir, &Options::default()).unwrap();
+    let show = |c: &mut Client, s: &str| -> String {
+        c.query_one(&format!("SHOW {s}"), &[]).unwrap().get(0)
+    };
+    assert_eq!(show(&mut c, "application_name"), "mine");
+    assert_eq!(show(&mut c, "lock_timeout"), "7s");
+    assert_eq!(show(&mut c, "statement_timeout"), "0");
+    assert_ne!(show(&mut c, "work_mem"), "64MB");
+}
