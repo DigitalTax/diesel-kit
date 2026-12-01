@@ -46,8 +46,9 @@ recreates them:
 - functions and procedures (`prokind` `f`, `p`); overloads are named `name(args)`
 - triggers (a disabled or replica trigger gets its `ALTER TABLE .. DISABLE/ENABLE .. TRIGGER`), policies
 - views, with their options (`security_barrier`, `check_option`...)
-- extensions (`CREATE EXTENSION IF NOT EXISTS .. WITH SCHEMA ..`), domains
-- privileges on tables that differ from the owner's default (`GRANT` / `REVOKE`)
+- extensions (`CREATE EXTENSION IF NOT EXISTS .. WITH SCHEMA ..`), domains (base type, `COLLATE`, default, `NOT NULL`, checks)
+- privileges on tables and views that differ from the owner's default (`GRANT` / `REVOKE`)
+- storage options of a primary key or unique constraint's index (`ALTER INDEX .. SET (fillfactor..)`; the constraint stays in the model)
 - what the typed model cannot express: `FORCE ROW LEVEL SECURITY`, storage options (`ALTER TABLE .. SET (fillfactor..)`),
   `REPLICA IDENTITY NOTHING|FULL`, exclusion constraints, `NOT VALID` or `NO INHERIT` checks, `MATCH FULL` or
   `ON DELETE SET NULL (cols)` foreign keys, deferrable unique constraints, indexes with a storage option, a tablespace,
@@ -55,22 +56,36 @@ recreates them:
 
 Raw objects are named `<table>.<name>` for what hangs off a table (clipped to 63 bytes with a hash when longer), and the
 object's own name otherwise. Functions, views and domains depend on every extension; dependencies PostgreSQL records
-(`pg_depend`: views, `BEGIN ATOMIC` functions, policies) and the table a trigger or policy is on are listed in
+(`pg_depend`: views, `BEGIN ATOMIC` functions, policies, a domain's checks and default, so a function a domain calls is created first) and the table a trigger or policy is on are listed in
 `depends_on`. A function's body is not parsed: a `LANGUAGE sql` function that reads a table the model creates later is
 not ordered after it (plpgsql is checked at run time, so it does not matter).
 
 ## What is an error (`PullError::Unsupported { object, reason }`)
 
 Never dropped silently. Partitioned tables and partitions, table inheritance, unlogged tables, materialized views,
-foreign tables, composite, range and base types, aggregate and window functions, rules, event triggers, virtual generated
-columns, columns with their own collation, identity columns with non-default sequence options, a primary key that is
-deferrable or has `INCLUDE`, `REPLICA IDENTITY USING INDEX`, privileges granted by a role that is not the owner, an enum
-named like a built-in type of the macro (`text`, `int`...), enums or foreign-key targets in a schema that is not pulled.
+foreign tables, composite, range and base (including shell) types, a column whose type is a table's row type, aggregate
+and window functions, rules, event triggers, statistics objects, user collations, operators, operator classes and
+families, text search configurations, dictionaries, parsers and templates, conversions, casts, virtual generated columns,
+columns with their own collation, identity columns with non-default sequence options, a primary key that is deferrable
+or has `INCLUDE`, `REPLICA IDENTITY USING INDEX`, privileges granted by a role that is not the owner, an enum named like
+a built-in type of the macro (`text`, `int`...).
+
+With `Options::schemas` the pulled schemas must be self-contained: anything a pulled object uses that lives in a schema
+that is not pulled (an enum, a domain, a function or sequence in a default, a foreign-key target...; found through
+`pg_depend`, not through function bodies) is `Unsupported`, as is an extension installed in such a schema. Extension
+members, `pg_catalog` and `public` extensions are fine.
+
+## Concurrent DDL
+
+The `pg_get_*` functions read the live catalog, not the transaction's snapshot, so DDL running during the read can make
+it fail halfway ("cache lookup failed", a NULL where there never is one). `introspect` repeats the whole read up to three
+times, each on a fresh snapshot, and then returns `PullError::ConcurrentDdl`: rerun when no DDL is running. It never
+panics and never returns a half-read model.
 
 ## Not read
 
 Comments, ownership (the pulled schema is created by whoever runs it; roles in `GRANT` must exist), tablespaces of tables,
-column storage and statistics targets, privileges on schemas, sequences, functions and columns, default privileges,
+column storage and statistics targets, privileges on schemas, sequences, functions, types and columns, default privileges,
 publications and subscriptions, and data (sequence values included). `pull` validates the model
 ([`Model::validate`](../crates/diesel-kit/src/validate.rs)) before writing, so a database `generate` would refuse is an
 error here (`PullError::Invalid`).

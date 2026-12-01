@@ -32,7 +32,7 @@ SELECT key, regexp_replace(line, '\s+', ' ', 'g') AS line FROM (
    WHERE EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'i')
   UNION ALL
   SELECT 'table ' || quote_ident(n.nspname) || '.' || quote_ident(c.relname),
-         'table ' || n.nspname || '.' || c.relname || ' rls=' || c.relrowsecurity || ' acl=' || coalesce(c.relacl, acldefault('r', c.relowner))::text
+         'table ' || n.nspname || '.' || c.relname || ' rls=' || c.relrowsecurity || ' acl={' || (SELECT string_agg(a::text, ',' ORDER BY a::text) FROM unnest(coalesce(c.relacl, acldefault('r', c.relowner))) a) || '}'
     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
    WHERE c.relkind IN ('r', 'p') AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\_toast%'
   UNION ALL

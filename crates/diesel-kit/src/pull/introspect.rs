@@ -115,6 +115,17 @@ fn not_ext(class: &str, oid: &str) -> String {
     )
 }
 
+/// Reads a column without panicking: a NULL where the catalog never has one means the catalog changed under the read.
+trait RowExt {
+    fn col<'a, T: postgres::types::FromSql<'a>>(&'a self, name: &str) -> Result<T, PullError>;
+}
+
+impl RowExt for Row {
+    fn col<'a, T: postgres::types::FromSql<'a>>(&'a self, name: &str) -> Result<T, PullError> {
+        self.try_get(name).map_err(|_| PullError::ConcurrentDdl)
+    }
+}
+
 type Params<'a> = [&'a (dyn ToSql + Sync)];
 
 struct Cx<'a, 'c> {
@@ -133,9 +144,44 @@ impl Cx<'_, '_> {
 /// Reads the schemas selected by `options` into a [`Model`]. Sorted and deterministic; never validates (see
 /// [`Model::validate`]); fails with [`PullError::Unsupported`] on what the model cannot hold, even as raw SQL.
 ///
+/// The `pg_get_*` functions read the live catalog, not the transaction's snapshot, so DDL running at the same time can
+/// make a read fail halfway. Such a read is repeated (up to three times, each one a fresh snapshot); if it never finds a
+/// quiet moment the result is [`PullError::ConcurrentDdl`], never a half-read model.
+///
 /// # Errors
 /// See [`PullError`].
 pub fn introspect(client: &mut Client, options: &Options) -> Result<Model, PullError> {
+    const ATTEMPTS: usize = 3;
+    for attempt in 1..=ATTEMPTS {
+        match read_once(client, options) {
+            Err(e) if is_concurrent(&e) => {
+                if attempt == ATTEMPTS {
+                    return Err(PullError::ConcurrentDdl);
+                }
+            }
+            other => return other,
+        }
+    }
+    Err(PullError::ConcurrentDdl)
+}
+
+/// Errors PostgreSQL gives when an object disappears between the snapshot and the `pg_get_*` call.
+fn is_concurrent(e: &PullError) -> bool {
+    match e {
+        PullError::ConcurrentDdl => true,
+        PullError::Db(m) => [
+            "cache lookup failed",
+            "with OID",
+            "could not find tuple",
+            "could not open relation",
+        ]
+        .iter()
+        .any(|p| m.contains(p)),
+        _ => false,
+    }
+}
+
+fn read_once(client: &mut Client, options: &Options) -> Result<Model, PullError> {
     let mut tx = client
         .build_transaction()
         .isolation_level(IsolationLevel::RepeatableRead)
@@ -164,7 +210,10 @@ fn selected_schemas(tx: &mut Transaction<'_>, options: &Options) -> Result<Vec<S
             &[],
         )
         .map_err(db)?;
-    let all: Vec<String> = rows.iter().map(|r| r.get("name")).collect();
+    let all: Vec<String> = rows
+        .iter()
+        .map(|r| r.col("name"))
+        .collect::<Result<_, _>>()?;
     if options.schemas.is_empty() {
         return Ok(all);
     }
@@ -236,15 +285,15 @@ struct SeqParams {
 }
 
 impl SeqParams {
-    fn of(r: &Row) -> Self {
-        Self {
-            start: r.get("start"),
-            increment: r.get("increment"),
-            min: r.get("min"),
-            max: r.get("max"),
-            cache: r.get("cache"),
-            cycle: r.get("cycle"),
-        }
+    fn of(r: &Row) -> Result<Self, PullError> {
+        Ok(Self {
+            start: r.col("start")?,
+            increment: r.col("increment")?,
+            min: r.col("min")?,
+            max: r.col("max")?,
+            cache: r.col("cache")?,
+            cycle: r.col("cycle")?,
+        })
     }
 }
 
@@ -264,6 +313,7 @@ impl Reader {
         self.domains(cx)?;
         self.tables(cx, &mut model, &identity)?;
         self.views(cx)?;
+        self.grants(cx)?;
         self.functions(cx)?;
         self.triggers(cx)?;
         self.policies(cx)?;
@@ -282,17 +332,17 @@ impl Reader {
             not_ext("pg_type", "t.oid")
         ))?;
         for r in &rows {
-            let name = ObjectName::new(r.get::<_, String>("schema"), r.get::<_, String>("name"));
+            let name = ObjectName::new(r.col::<String>("schema")?, r.col::<String>("name")?);
             if BUILTIN_TYPES.contains(&name.name.as_str()) {
                 return Err(unsupported(
                     format!("enum {name}"),
                     "its name is a built-in type name of the schema! macro; rename it",
                 ));
             }
-            self.enums.insert(r.get("oid"), name.clone());
+            self.enums.insert(r.col("oid")?, name.clone());
             model
                 .enums
-                .push(Enum::new(name, r.get::<_, Vec<String>>("labels")));
+                .push(Enum::new(name, r.col::<Vec<String>>("labels")?));
         }
         Ok(())
     }
@@ -317,16 +367,16 @@ impl Reader {
         ))?;
         let mut identity = HashMap::new();
         for r in &rows {
-            let name = ObjectName::new(r.get::<_, String>("schema"), r.get::<_, String>("name"));
-            let p = SeqParams::of(r);
-            if r.get::<_, Option<String>>("deptype").as_deref() == Some("i") {
+            let name = ObjectName::new(r.col::<String>("schema")?, r.col::<String>("name")?);
+            let p = SeqParams::of(r)?;
+            if r.col::<Option<String>>("deptype")?.as_deref() == Some("i") {
                 identity.insert(
-                    (r.get("owner"), r.get("owner_column")),
+                    (r.col("owner")?, r.col("owner_column")?),
                     (name.to_string(), p),
                 );
                 continue;
             }
-            self.rels.insert(r.get("oid"), name.clone());
+            self.rels.insert(r.col("oid")?, name.clone());
             model.sequences.push(sequence(name, &p));
         }
         Ok(identity)
@@ -351,12 +401,12 @@ impl Reader {
         ))?;
         let mut tables: Vec<(Oid, Table)> = Vec::new();
         for r in &rows {
-            let name = ObjectName::new(r.get::<_, String>("schema"), r.get::<_, String>("name"));
-            let oid: Oid = r.get("oid");
+            let name = ObjectName::new(r.col::<String>("schema")?, r.col::<String>("name")?);
+            let oid: Oid = r.col("oid")?;
             self.rels.insert(oid, name.clone());
             let mut table = Table::new(name.clone());
-            table.rls_enabled = r.get("rls");
-            if r.get::<_, bool>("force_rls") {
+            table.rls_enabled = r.col("rls")?;
+            if r.col::<bool>("force_rls")? {
                 self.table_raw(
                     &name,
                     "force_rls",
@@ -367,7 +417,7 @@ impl Reader {
                     ),
                 );
             }
-            if let Some(options) = r.get::<_, Option<Vec<String>>>("options") {
+            if let Some(options) = r.col::<Option<Vec<String>>>("options")? {
                 let keys: Vec<&str> = options
                     .iter()
                     .map(|o| o.split_once('=').map_or(o.as_str(), |(k, _)| k))
@@ -387,7 +437,7 @@ impl Reader {
                     ),
                 );
             }
-            let identity_sql = match r.get::<_, String>("replident").as_str() {
+            let identity_sql = match r.col::<String>("replident")?.as_str() {
                 "n" => Some("NOTHING"),
                 "f" => Some("FULL"),
                 "d" => None,
@@ -411,7 +461,6 @@ impl Reader {
         self.columns(cx, &mut tables, identity)?;
         self.constraints(cx, &mut tables)?;
         self.indexes(cx, &mut tables)?;
-        self.grants(cx, &tables)?;
         for (_, mut t) in tables {
             t.uniques.sort_by(|a, b| a.name.cmp(&b.name));
             t.indexes.sort_by(|a, b| a.name.cmp(&b.name));
@@ -457,22 +506,22 @@ impl Reader {
             not_ext("pg_class", "c.oid")
         ))?;
         for r in &rows {
-            let rel: Oid = r.get("rel");
+            let rel: Oid = r.col("rel")?;
             let Some((_, table)) = tables.iter_mut().find(|(oid, _)| *oid == rel) else {
                 continue;
             };
-            let name: String = r.get("name");
+            let name: String = r.col("name")?;
             let place = format!("column {}.{name}", table.name);
-            let format: String = r.get("format");
-            let collation: Oid = r.get("collation");
-            if collation != 0 && collation != r.get::<_, Oid>("type_collation") {
+            let format: String = r.col("format")?;
+            let collation: Oid = r.col("collation")?;
+            if collation != 0 && collation != r.col::<Oid>("type_collation")? {
                 return Err(unsupported(place, "it has its own collation"));
             }
             let ty = self.column_type(r, &format, &place)?;
             let mut column = Column::new(name, ty);
-            column.not_null = r.get("not_null");
-            let expr: Option<String> = r.get("expr");
-            match r.get::<_, String>("generated").as_str() {
+            column.not_null = r.col("not_null")?;
+            let expr: Option<String> = r.col("expr")?;
+            match r.col::<String>("generated")?.as_str() {
                 "" => column.default = expr.map(DefaultValue::Sql),
                 "s" => column.generated = expr,
                 _ => {
@@ -482,13 +531,13 @@ impl Reader {
                     ));
                 }
             }
-            column.identity = match r.get::<_, String>("identity").as_str() {
+            column.identity = match r.col::<String>("identity")?.as_str() {
                 "a" => Some(IdentityKind::Always),
                 "d" => Some(IdentityKind::ByDefault),
                 _ => None,
             };
             if column.identity.is_some() {
-                let key = (rel, r.get::<_, i16>("num"));
+                let key = (rel, r.col::<i16>("num")?);
                 let Some((seq, p)) = identity.get(&key) else {
                     return Err(unsupported(place, "its identity sequence was not found"));
                 };
@@ -522,12 +571,24 @@ impl Reader {
                 )
             })
         };
-        if r.get::<_, String>("typtype") == "e" {
-            return enum_of(r.get("typid")).map(SqlType::Enum);
+        let row_type = || {
+            unsupported(
+                place.to_owned(),
+                "its type is a table's row type (or a composite type), which the model cannot create",
+            )
+        };
+        if r.col::<String>("typtype")? == "c" {
+            return Err(row_type());
         }
-        if r.get::<_, String>("category") == "A" {
-            let element = if r.get::<_, Option<String>>("elem_typtype").as_deref() == Some("e") {
-                SqlType::Enum(enum_of(r.get("elem"))?)
+        if r.col::<String>("typtype")? == "e" {
+            return enum_of(r.col("typid")?).map(SqlType::Enum);
+        }
+        if r.col::<String>("category")? == "A" {
+            if r.col::<Option<String>>("elem_typtype")?.as_deref() == Some("c") {
+                return Err(row_type());
+            }
+            let element = if r.col::<Option<String>>("elem_typtype")?.as_deref() == Some("e") {
+                SqlType::Enum(enum_of(r.col("elem")?)?)
             } else {
                 parse_type(format.trim_end_matches("[]"))
             };
@@ -552,24 +613,58 @@ impl Reader {
                     co.condeferrable AS deferrable, co.condeferred AS deferred, co.convalidated AS validated,
                     co.connoinherit AS noinherit, co.confupdtype::text AS upd, co.confdeltype::text AS del,
                     co.confmatchtype::text AS matchtype, co.confdelsetcols IS NOT NULL AS delsetcols,
+                    ic.reloptions::text[] AS index_options, ic.relname::text AS index_name,
                     coalesce(i.indnullsnotdistinct, false) AS nnd, coalesce(i.indnatts > i.indnkeyatts, false) AS has_include
                FROM pg_constraint co JOIN pg_class c ON c.oid = co.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace
                LEFT JOIN pg_index i ON i.indexrelid = co.conindid AND co.contype IN ('p', 'u')
+               LEFT JOIN pg_class ic ON ic.oid = i.indexrelid
               WHERE co.contype IN ('p', 'u', 'c', 'f', 'x') AND c.relkind = 'r' AND co.conparentid = 0
                 AND n.nspname::text = ANY($1) AND {}
               ORDER BY co.conrelid, co.conname",
             not_ext("pg_class", "c.oid")
         ))?;
         for r in &rows {
-            let rel: Oid = r.get("rel");
+            let rel: Oid = r.col("rel")?;
             let Some((_, table)) = tables.iter_mut().find(|(oid, _)| *oid == rel) else {
                 continue;
             };
-            let name: String = r.get("name");
-            let cols: Vec<String> = r.get("cols");
-            let kind: String = r.get("kind");
+            let name: String = r.col("name")?;
+            let cols: Vec<String> = r.col("cols")?;
+            let kind: String = r.col("kind")?;
             let place = format!("constraint {} of table {}", name, table.name);
-            let plain_key = !r.get::<_, bool>("deferrable") && !r.get::<_, bool>("has_include");
+            let plain_key = !r.col::<bool>("deferrable")? && !r.col::<bool>("has_include")?;
+            if plain_key
+                && matches!(kind.as_str(), "p" | "u")
+                && let Some(options) = r.col::<Option<Vec<String>>>("index_options")?
+            {
+                {
+                    let index =
+                        ObjectName::new(table.name.schema.clone(), r.col::<String>("index_name")?);
+                    let keys: Vec<&str> = options
+                        .iter()
+                        .map(|o| o.split_once('=').map_or(o.as_str(), |(k, _)| k))
+                        .collect();
+                    let mut raw = Raw::new(
+                        ObjectName::new(
+                            table.name.schema.clone(),
+                            format!("{}.{}.options", table.name.name, name),
+                        ),
+                        SqlObjectKind::Other,
+                        format!(
+                            "ALTER INDEX {} SET ({})",
+                            qualified(&index),
+                            options.join(", ")
+                        ),
+                        format!(
+                            "ALTER INDEX {} RESET ({})",
+                            qualified(&index),
+                            keys.join(", ")
+                        ),
+                    );
+                    raw.depends.push(table.name.clone());
+                    self.raws.push(raw);
+                }
+            }
             match kind.as_str() {
                 "p" if plain_key => {
                     table.primary_key = Some(PrimaryKey {
@@ -586,37 +681,37 @@ impl Reader {
                 "u" if plain_key => table.uniques.push(Unique {
                     name,
                     columns: cols,
-                    nulls_not_distinct: r.get("nnd"),
+                    nulls_not_distinct: r.col("nnd")?,
                 }),
-                "c" if r.get::<_, bool>("validated") && !r.get::<_, bool>("noinherit") => {
+                "c" if r.col::<bool>("validated")? && !r.col::<bool>("noinherit")? => {
                     table
                         .checks
-                        .push(Check::new(name, r.get::<_, String>("expr")));
+                        .push(Check::new(name, r.col::<String>("expr")?));
                 }
-                "f" if r.get::<_, bool>("validated")
-                    && r.get::<_, String>("matchtype") == "s"
-                    && !r.get::<_, bool>("delsetcols") =>
+                "f" if r.col::<bool>("validated")?
+                    && r.col::<String>("matchtype")? == "s"
+                    && !r.col::<bool>("delsetcols")? =>
                 {
-                    let refrel: Oid = r.get("refrel");
+                    let refrel: Oid = r.col("refrel")?;
                     let Some(target) = self.rels.get(&refrel).cloned() else {
                         return Err(unsupported(
                             place,
                             "it references a table that is not pulled (another schema or an extension)",
                         ));
                     };
-                    let deferral =
-                        match (r.get::<_, bool>("deferrable"), r.get::<_, bool>("deferred")) {
-                            (false, _) => None,
-                            (true, false) => Some(Deferral::InitiallyImmediate),
-                            (true, true) => Some(Deferral::InitiallyDeferred),
-                        };
+                    let deferral = match (r.col::<bool>("deferrable")?, r.col::<bool>("deferred")?)
+                    {
+                        (false, _) => None,
+                        (true, false) => Some(Deferral::InitiallyImmediate),
+                        (true, true) => Some(Deferral::InitiallyDeferred),
+                    };
                     table.foreign_keys.push(ForeignKey {
                         name,
                         columns: cols,
                         references: target,
-                        referenced_columns: r.get("refcols"),
-                        on_delete: action(&r.get::<_, String>("del")),
-                        on_update: action(&r.get::<_, String>("upd")),
+                        referenced_columns: r.col("refcols")?,
+                        on_delete: action(&r.col::<String>("del")?),
+                        on_update: action(&r.col::<String>("upd")?),
                         deferral,
                     });
                 }
@@ -634,7 +729,7 @@ impl Reader {
                             "ALTER TABLE {} ADD CONSTRAINT {} {}",
                             qualified(&table_name),
                             quote(&name),
-                            r.get::<_, String>("def")
+                            r.col::<String>("def")?
                         ),
                         format!(
                             "ALTER TABLE {} DROP CONSTRAINT {}",
@@ -643,7 +738,7 @@ impl Reader {
                         ),
                     );
                     raw.depends.push(table_name);
-                    if let Some(target) = self.rels.get(&r.get::<_, Oid>("refrel")) {
+                    if let Some(target) = self.rels.get(&r.col::<Oid>("refrel")?) {
                         raw.depends.push(target.clone());
                     }
                     self.raws.push(raw);
@@ -690,45 +785,47 @@ impl Reader {
         ))?;
         let mut by_index: BTreeMap<Oid, Vec<&Row>> = BTreeMap::new();
         for r in &key_rows {
-            by_index.entry(r.get("oid")).or_default().push(r);
+            by_index.entry(r.col("oid")?).or_default().push(r);
         }
         for r in &rows {
-            if r.get::<_, bool>("backs") {
+            if r.col::<bool>("backs")? {
                 continue;
             }
-            let rel: Oid = r.get("rel");
+            let rel: Oid = r.col("rel")?;
             let Some((_, table)) = tables.iter_mut().find(|(oid, _)| *oid == rel) else {
                 continue;
             };
-            let name: String = r.get("name");
-            if r.get::<_, bool>("replident") {
+            let name: String = r.col("name")?;
+            if r.col::<bool>("replident")? {
                 return Err(unsupported(
                     format!("index {name} of table {}", table.name),
                     "REPLICA IDENTITY USING INDEX is not supported",
                 ));
             }
-            let keys = usize::try_from(r.get::<_, i32>("keys")).unwrap_or(0);
+            let keys = usize::try_from(r.col::<i32>("keys")?).unwrap_or(0);
             let mut index = Index::new(name.clone(), []);
-            let mut exact = r.get::<_, bool>("valid")
-                && !r.get::<_, bool>("storage")
-                && !(r.get::<_, bool>("nnd") && r.get::<_, bool>("is_unique"));
-            index.unique = r.get("is_unique");
-            index.method = IndexMethod::from_name(&r.get::<_, String>("method"));
-            index.where_clause = r.get("predicate");
+            let mut exact = r.col::<bool>("valid")?
+                && !r.col::<bool>("storage")?
+                && !(r.col::<bool>("nnd")? && r.col::<bool>("is_unique")?);
+            index.unique = r.col("is_unique")?;
+            index.method = IndexMethod::from_name(&r.col::<String>("method")?);
+            index.where_clause = r.col("predicate")?;
             for (n, k) in by_index
-                .get(&r.get("oid"))
+                .get(&r.col("oid")?)
                 .map_or(&[][..], Vec::as_slice)
                 .iter()
                 .enumerate()
             {
-                let attname: Option<String> = k.get("column");
+                let attname: Option<String> = k.col("column")?;
                 if n >= keys {
                     index.include.extend(attname);
                     continue;
                 }
-                let key =
-                    attname.map_or_else(|| IndexKey::Expression(k.get("expr")), IndexKey::Column);
-                let option: i32 = k.get("option");
+                let key = match attname {
+                    Some(n) => IndexKey::Column(n),
+                    None => IndexKey::Expression(k.col("expr")?),
+                };
+                let option: i32 = k.col("option")?;
                 let desc = option & 1 != 0;
                 let nulls_first = option & 2 != 0;
                 let column = IndexColumn {
@@ -744,10 +841,10 @@ impl Reader {
                     } else {
                         NullsOrder::Last
                     }),
-                    opclass: k.get("opclass"),
+                    opclass: k.col("opclass")?,
                 };
                 // The model has no per-column collation.
-                let collation: Oid = k.get("collation");
+                let collation: Oid = k.col("collation")?;
                 if collation != 0 && collation != 100 {
                     exact = false;
                 }
@@ -763,7 +860,7 @@ impl Reader {
                         format!("{}.{name}", table_name.name),
                     ),
                     SqlObjectKind::Other,
-                    r.get::<_, String>("def"),
+                    r.col::<String>("def")?,
                     format!(
                         "DROP INDEX {}",
                         qualified(&ObjectName::new(table_name.schema.clone(), name))
@@ -778,40 +875,47 @@ impl Reader {
 
     #[allow(clippy::too_many_lines)] // the two ACL sides and their statements are read together
     /// Privileges on tables that differ from the owner's default, as one raw `Grant` per table.
-    fn grants(&mut self, cx: &mut Cx<'_, '_>, tables: &[(Oid, Table)]) -> Result<(), PullError> {
+    fn grants(&mut self, cx: &mut Cx<'_, '_>) -> Result<(), PullError> {
         let rows = cx.rows(&format!(
             "SELECT c.oid AS rel, 'actual' AS side, pg_get_userbyid(x.grantor)::text AS grantor,
                     CASE WHEN x.grantee = 0 THEN NULL ELSE pg_get_userbyid(x.grantee)::text END AS grantee,
                     x.privilege_type::text AS privilege, x.is_grantable AS grantable, pg_get_userbyid(c.relowner)::text AS owner
                FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
                CROSS JOIN LATERAL aclexplode(c.relacl) x
-              WHERE c.relkind = 'r' AND c.relacl IS NOT NULL AND n.nspname::text = ANY($1) AND {0}
+              WHERE c.relkind IN ('r', 'v') AND c.relacl IS NOT NULL AND n.nspname::text = ANY($1) AND {0}
              UNION ALL
              SELECT c.oid, 'default', pg_get_userbyid(x.grantor)::text,
                     CASE WHEN x.grantee = 0 THEN NULL ELSE pg_get_userbyid(x.grantee)::text END,
                     x.privilege_type::text, x.is_grantable, pg_get_userbyid(c.relowner)::text
                FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
                CROSS JOIN LATERAL aclexplode(acldefault('r', c.relowner)) x
-              WHERE c.relkind = 'r' AND c.relacl IS NOT NULL AND n.nspname::text = ANY($1) AND {0}",
+              WHERE c.relkind IN ('r', 'v') AND c.relacl IS NOT NULL AND n.nspname::text = ANY($1) AND {0}",
             not_ext("pg_class", "c.oid")
         ))?;
         let mut actual: BTreeMap<Oid, BTreeSet<Privilege>> = BTreeMap::new();
         let mut default: BTreeMap<Oid, BTreeSet<Privilege>> = BTreeMap::new();
         for r in &rows {
             let entry = (
-                r.get::<_, String>("grantor"),
-                r.get::<_, Option<String>>("grantee"),
-                r.get::<_, String>("privilege"),
-                r.get::<_, bool>("grantable"),
+                r.col::<String>("grantor")?,
+                r.col::<Option<String>>("grantee")?,
+                r.col::<String>("privilege")?,
+                r.col::<bool>("grantable")?,
             );
-            let side = if r.get::<_, String>("side") == "actual" {
+            let side = if r.col::<String>("side")? == "actual" {
                 &mut actual
             } else {
                 &mut default
             };
-            side.entry(r.get("rel")).or_default().insert(entry);
+            side.entry(r.col("rel")?).or_default().insert(entry);
         }
-        for (oid, table) in tables {
+        let mut relations: Vec<(Oid, ObjectName)> = self
+            .rels
+            .iter()
+            .filter(|(oid, _)| actual.contains_key(oid))
+            .map(|(oid, n)| (*oid, n.clone()))
+            .collect();
+        relations.sort_by(|a, b| a.1.cmp(&b.1));
+        for (oid, name) in &relations {
             let Some(have) = actual.get(oid) else {
                 continue;
             };
@@ -829,7 +933,7 @@ impl Reader {
             };
             if let Some(other) = have.iter().find(|e| e.0 != owner && !want.contains(*e)) {
                 return Err(unsupported(
-                    format!("table {}", table.name),
+                    format!("table {name}"),
                     format!(
                         "privileges granted by {}, not by its owner, are not supported",
                         other.0
@@ -837,7 +941,7 @@ impl Reader {
                 ));
             }
             let (mut create, mut drop) = (Vec::new(), Vec::new());
-            let on = format!("ON TABLE {}", qualified(&table.name));
+            let on = format!("ON TABLE {}", qualified(name));
             let role =
                 |g: &Option<String>| g.as_ref().map_or_else(|| "PUBLIC".to_owned(), |g| quote(g));
             for ((grantee, grantable), privileges) in group(want.difference(have).collect()) {
@@ -870,15 +974,12 @@ impl Reader {
                 continue;
             }
             let mut raw = Raw::new(
-                ObjectName::new(
-                    table.name.schema.clone(),
-                    format!("{}.grants", table.name.name),
-                ),
+                ObjectName::new(name.schema.clone(), format!("{}.grants", name.name)),
                 SqlObjectKind::Grant,
                 create.join(";\n"),
                 drop.join(";\n"),
             );
-            raw.depends.push(table.name.clone());
+            raw.depends.push(name.clone());
             self.raws.push(raw);
         }
         Ok(())
@@ -896,7 +997,16 @@ impl Reader {
             )
             .map_err(db)?;
         for r in &rows {
-            let (name, schema): (String, String) = (r.get("name"), r.get("schema"));
+            let (name, schema): (String, String) = (r.col("name")?, r.col("schema")?);
+            if schema != "pg_catalog"
+                && schema != ObjectName::PUBLIC
+                && !cx.schemas.contains(&schema)
+            {
+                return Err(unsupported(
+                    format!("extension {name}"),
+                    format!("it is installed in schema {schema}, which is not pulled"),
+                ));
+            }
             let with = if schema == "pg_catalog" {
                 String::new()
             } else {
@@ -916,27 +1026,33 @@ impl Reader {
         let rows = cx.rows(&format!(
             "SELECT t.oid, n.nspname::text AS schema, t.typname::text AS name, format_type(t.typbasetype, t.typtypmod) AS base,
                     t.typbasetype AS base_oid, t.typnotnull AS not_null, pg_get_expr(t.typdefaultbin, 0) AS default,
+                    (SELECT quote_ident(cn.nspname) || '.' || quote_ident(co.collname) FROM pg_collation co
+                       JOIN pg_namespace cn ON cn.oid = co.collnamespace
+                      WHERE co.oid = t.typcollation AND t.typcollation <> bt.typcollation) AS collation,
                     ARRAY(SELECT 'CONSTRAINT ' || quote_ident(co.conname) || ' ' || pg_get_constraintdef(co.oid)
                             FROM pg_constraint co WHERE co.contypid = t.oid AND co.contype = 'c' ORDER BY co.conname) AS checks
-               FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+               FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace JOIN pg_type bt ON bt.oid = t.typbasetype
               WHERE t.typtype = 'd' AND n.nspname::text = ANY($1) AND {}
               ORDER BY 2, 3",
             not_ext("pg_type", "t.oid")
         ))?;
         for r in &rows {
-            let name = ObjectName::new(r.get::<_, String>("schema"), r.get::<_, String>("name"));
+            let name = ObjectName::new(r.col::<String>("schema")?, r.col::<String>("name")?);
             let mut create = format!(
                 "CREATE DOMAIN {} AS {}",
                 qualified(&name),
-                r.get::<_, String>("base")
+                r.col::<String>("base")?
             );
-            if let Some(d) = r.get::<_, Option<String>>("default") {
+            if let Some(c) = r.col::<Option<String>>("collation")? {
+                let _ = write!(create, " COLLATE {c}");
+            }
+            if let Some(d) = r.col::<Option<String>>("default")? {
                 let _ = write!(create, " DEFAULT {d}");
             }
-            if r.get("not_null") {
+            if r.col("not_null")? {
                 create.push_str(" NOT NULL");
             }
-            for c in r.get::<_, Vec<String>>("checks") {
+            for c in r.col::<Vec<String>>("checks")? {
                 let _ = write!(create, " {c}");
             }
             let mut raw = Raw::new(
@@ -945,8 +1061,8 @@ impl Reader {
                 create,
                 format!("DROP DOMAIN {}", qualified(&name)),
             );
-            raw.key = Some((Class::Type, r.get("oid")));
-            raw.catalog_deps.push((Class::Type, r.get("base_oid")));
+            raw.key = Some((Class::Type, r.col("oid")?));
+            raw.catalog_deps.push((Class::Type, r.col("base_oid")?));
             raw.after_extensions = true;
             self.raws.push(raw);
         }
@@ -963,11 +1079,11 @@ impl Reader {
             not_ext("pg_class", "c.oid")
         ))?;
         for r in &rows {
-            let name = ObjectName::new(r.get::<_, String>("schema"), r.get::<_, String>("name"));
+            let name = ObjectName::new(r.col::<String>("schema")?, r.col::<String>("name")?);
             let options = r
                 .get::<_, Option<Vec<String>>>("options")
                 .map_or_else(String::new, |o| format!(" WITH ({})", o.join(", ")));
-            let def: String = r.get("def");
+            let def: String = r.col("def")?;
             let mut raw = Raw::new(
                 name.clone(),
                 SqlObjectKind::View,
@@ -978,9 +1094,9 @@ impl Reader {
                 ),
                 format!("DROP VIEW {}", qualified(&name)),
             );
-            raw.key = Some((Class::Rel, r.get("oid")));
+            raw.key = Some((Class::Rel, r.col("oid")?));
             raw.after_extensions = true;
-            self.rels.insert(r.get("oid"), name);
+            self.rels.insert(r.col("oid")?, name);
             self.raws.push(raw);
         }
         Ok(())
@@ -999,8 +1115,8 @@ impl Reader {
         ))?;
         for r in &rows {
             let (schema, base, args): (String, String, String) =
-                (r.get("schema"), r.get("name"), r.get("args"));
-            let kind: String = r.get("kind");
+                (r.col("schema")?, r.col("name")?, r.col("args")?);
+            let kind: String = r.col("kind")?;
             if !matches!(kind.as_str(), "f" | "p") {
                 return Err(unsupported(
                     format!("function {schema}.{base}({args})"),
@@ -1008,7 +1124,7 @@ impl Reader {
                 ));
             }
             let sql_kind = if kind == "p" { "PROCEDURE" } else { "FUNCTION" };
-            let overloaded = r.get::<_, i64>("same") > 1;
+            let overloaded = r.col::<i64>("same")? > 1;
             let name = ObjectName::new(
                 schema.clone(),
                 if overloaded {
@@ -1020,13 +1136,13 @@ impl Reader {
             let mut raw = Raw::new(
                 name,
                 SqlObjectKind::Function,
-                r.get::<_, String>("def"),
+                r.col::<String>("def")?,
                 format!(
                     "DROP {sql_kind} {}({args})",
                     qualified(&ObjectName::new(schema, base))
                 ),
             );
-            raw.key = Some((Class::Proc, r.get("oid")));
+            raw.key = Some((Class::Proc, r.col("oid")?));
             raw.after_extensions = true;
             self.raws.push(raw);
         }
@@ -1044,12 +1160,12 @@ impl Reader {
             not_ext("pg_class", "c.oid")
         ))?;
         for r in &rows {
-            let Some(table) = self.rels.get(&r.get::<_, Oid>("rel")).cloned() else {
+            let Some(table) = self.rels.get(&r.col::<Oid>("rel")?).cloned() else {
                 continue;
             };
-            let name: String = r.get("name");
-            let mut create: String = r.get("def");
-            let state = match r.get::<_, String>("enabled").as_str() {
+            let name: String = r.col("name")?;
+            let mut create: String = r.col("def")?;
+            let state = match r.col::<String>("enabled")?.as_str() {
                 "D" => Some("DISABLE"),
                 "R" => Some("ENABLE REPLICA"),
                 "A" => Some("ENABLE ALWAYS"),
@@ -1070,7 +1186,7 @@ impl Reader {
                 format!("DROP TRIGGER {} ON {}", quote(&name), qualified(&table)),
             );
             raw.depends.push(table);
-            raw.catalog_deps.push((Class::Proc, r.get("func")));
+            raw.catalog_deps.push((Class::Proc, r.col("func")?));
             self.raws.push(raw);
         }
         Ok(())
@@ -1088,29 +1204,29 @@ impl Reader {
             not_ext("pg_class", "c.oid")
         ))?;
         for r in &rows {
-            let Some(table) = self.rels.get(&r.get::<_, Oid>("rel")).cloned() else {
+            let Some(table) = self.rels.get(&r.col::<Oid>("rel")?).cloned() else {
                 continue;
             };
-            let name: String = r.get("name");
+            let name: String = r.col("name")?;
             let mut create = format!("CREATE POLICY {} ON {}", quote(&name), qualified(&table));
-            if !r.get::<_, bool>("permissive") {
+            if !r.col::<bool>("permissive")? {
                 create.push_str(" AS RESTRICTIVE");
             }
-            match r.get::<_, String>("cmd").as_str() {
+            match r.col::<String>("cmd")?.as_str() {
                 "r" => create.push_str(" FOR SELECT"),
                 "a" => create.push_str(" FOR INSERT"),
                 "w" => create.push_str(" FOR UPDATE"),
                 "d" => create.push_str(" FOR DELETE"),
                 _ => {}
             }
-            let roles: Vec<String> = r.get("roles");
+            let roles: Vec<String> = r.col("roles")?;
             if roles != ["PUBLIC"] {
                 let _ = write!(create, " TO {}", roles.join(", "));
             }
-            if let Some(u) = r.get::<_, Option<String>>("using") {
+            if let Some(u) = r.col::<Option<String>>("using")? {
                 let _ = write!(create, " USING ({u})");
             }
-            if let Some(c) = r.get::<_, Option<String>>("check") {
+            if let Some(c) = r.col::<Option<String>>("check")? {
                 let _ = write!(create, " WITH CHECK ({c})");
             }
             let mut raw = Raw::new(
@@ -1120,7 +1236,7 @@ impl Reader {
                 format!("DROP POLICY {} ON {}", quote(&name), qualified(&table)),
             );
             raw.depends.push(table);
-            raw.key = Some((Class::Policy, r.get("oid")));
+            raw.key = Some((Class::Policy, r.col("oid")?));
             self.raws.push(raw);
         }
         Ok(())
@@ -1172,8 +1288,10 @@ impl Reader {
             .tx
             .query(
                 "SELECT CASE WHEN d.classid = 'pg_proc'::regclass THEN 'proc' WHEN d.classid = 'pg_policy'::regclass THEN 'policy'
+                            WHEN d.classid IN ('pg_constraint'::regclass, 'pg_type'::regclass) THEN 'type'
                             ELSE 'rel' END AS owner_class,
-                        CASE WHEN d.classid = 'pg_rewrite'::regclass THEN r.ev_class ELSE d.objid END AS owner,
+                        CASE WHEN d.classid = 'pg_rewrite'::regclass THEN r.ev_class
+                             WHEN d.classid = 'pg_constraint'::regclass THEN co.contypid ELSE d.objid END AS owner,
                         CASE WHEN d.refclassid = 'pg_proc'::regclass THEN 'proc'
                              WHEN d.refclassid = 'pg_type'::regclass AND coalesce(t.typrelid, 0) = 0 THEN 'type'
                              ELSE 'rel' END AS ref_class,
@@ -1181,8 +1299,13 @@ impl Reader {
                              ELSE d.refobjid END AS ref
                    FROM pg_depend d
                    LEFT JOIN pg_rewrite r ON d.classid = 'pg_rewrite'::regclass AND r.oid = d.objid
+                   LEFT JOIN pg_constraint co ON d.classid = 'pg_constraint'::regclass AND co.oid = d.objid
+                   LEFT JOIN pg_type dt ON d.classid = 'pg_type'::regclass AND dt.oid = d.objid
                    LEFT JOIN pg_type t ON d.refclassid = 'pg_type'::regclass AND t.oid = d.refobjid
-                  WHERE d.classid IN ('pg_proc'::regclass, 'pg_rewrite'::regclass, 'pg_policy'::regclass)
+                  WHERE d.classid IN ('pg_proc'::regclass, 'pg_rewrite'::regclass, 'pg_policy'::regclass,
+                                      'pg_constraint'::regclass, 'pg_type'::regclass)
+                    AND (d.classid <> 'pg_constraint'::regclass OR co.contypid <> 0)
+                    AND (d.classid <> 'pg_type'::regclass OR dt.typtype = 'd')
                     AND d.refclassid IN ('pg_class'::regclass, 'pg_proc'::regclass, 'pg_type'::regclass)
                     AND d.deptype = 'n'",
                 &[],
@@ -1196,9 +1319,9 @@ impl Reader {
         };
         for r in &rows {
             from_catalog
-                .entry((class(&r.get::<_, String>("owner_class")), r.get("owner")))
+                .entry((class(&r.col::<String>("owner_class")?), r.col("owner")?))
                 .or_default()
-                .push((class(&r.get::<_, String>("ref_class")), r.get("ref")));
+                .push((class(&r.col::<String>("ref_class")?), r.col("ref")?));
         }
         let extensions: Vec<ObjectName> = raws
             .iter()
@@ -1238,6 +1361,7 @@ impl Reader {
 }
 
 /// What the model cannot hold at all, found before anything is read.
+#[allow(clippy::too_many_lines)] // one list of refusals, read top to bottom
 fn reject_unsupported(cx: &mut Cx<'_, '_>) -> Result<(), PullError> {
     let rows = cx.rows(&format!(
         "SELECT n.nspname::text AS schema, c.relname::text AS name, c.relkind::text AS kind, c.relispartition AS partition,
@@ -1251,14 +1375,14 @@ fn reject_unsupported(cx: &mut Cx<'_, '_>) -> Result<(), PullError> {
         not_ext("pg_class", "c.oid")
     ))?;
     if let Some(r) = rows.first() {
-        let (schema, name): (String, String) = (r.get("schema"), r.get("name"));
-        let reason = match r.get::<_, String>("kind").as_str() {
+        let (schema, name): (String, String) = (r.col("schema")?, r.col("name")?);
+        let reason = match r.col::<String>("kind")?.as_str() {
             "p" => "partitioned tables are not supported",
             "m" => "materialized views are not supported",
             "f" => "foreign tables are not supported",
             "c" => "composite types are not supported",
-            _ if r.get::<_, bool>("partition") => "partitions are not supported",
-            _ if r.get::<_, String>("persistence") != "p" => "unlogged tables are not supported",
+            _ if r.col::<bool>("partition")? => "partitions are not supported",
+            _ if r.col::<String>("persistence")? != "p" => "unlogged tables are not supported",
             _ => "table inheritance is not supported",
         };
         return Err(unsupported(format!("{schema}.{name}"), reason));
@@ -1272,15 +1396,15 @@ fn reject_unsupported(cx: &mut Cx<'_, '_>) -> Result<(), PullError> {
         not_ext("pg_type", "t.oid")
     ))?;
     if let Some(r) = rows.first() {
-        let reason = match r.get::<_, String>("kind").as_str() {
+        let reason = match r.col::<String>("kind")?.as_str() {
             "b" => "base types are not supported",
             _ => "range types are not supported",
         };
         return Err(unsupported(
             format!(
                 "type {}.{}",
-                r.get::<_, String>("schema"),
-                r.get::<_, String>("name")
+                r.col::<String>("schema")?,
+                r.col::<String>("name")?
             ),
             reason,
         ));
@@ -1296,11 +1420,87 @@ fn reject_unsupported(cx: &mut Cx<'_, '_>) -> Result<(), PullError> {
         return Err(unsupported(
             format!(
                 "rule {} on {}.{}",
-                r.get::<_, String>("rule"),
-                r.get::<_, String>("schema"),
-                r.get::<_, String>("name")
+                r.col::<String>("rule")?,
+                r.col::<String>("schema")?,
+                r.col::<String>("name")?
             ),
             "rules are not supported",
+        ));
+    }
+    // Objects of kinds the model has no place for, one catalog at a time.
+    let named = |class: &str, alias: &str, ns: &str, name: &str, table: &str| {
+        format!(
+            "SELECT n.nspname::text || '.' || {alias}.{name}::text AS name FROM {table} {alias}
+               JOIN pg_namespace n ON n.oid = {alias}.{ns}
+              WHERE n.nspname::text = ANY($1) AND {alias}.oid >= 16384 AND {} ORDER BY 1",
+            not_ext(class, &format!("{alias}.oid"))
+        )
+    };
+    let kinds = [
+        ("statistics object", named("pg_statistic_ext", "s", "stxnamespace", "stxname", "pg_statistic_ext")),
+        ("collation", named("pg_collation", "c", "collnamespace", "collname", "pg_collation")),
+        ("operator", named("pg_operator", "o", "oprnamespace", "oprname", "pg_operator")),
+        ("operator class", named("pg_opclass", "o", "opcnamespace", "opcname", "pg_opclass")),
+        ("operator family", named("pg_opfamily", "o", "opfnamespace", "opfname", "pg_opfamily")),
+        ("text search configuration", named("pg_ts_config", "o", "cfgnamespace", "cfgname", "pg_ts_config")),
+        ("text search dictionary", named("pg_ts_dict", "o", "dictnamespace", "dictname", "pg_ts_dict")),
+        ("text search parser", named("pg_ts_parser", "o", "prsnamespace", "prsname", "pg_ts_parser")),
+        ("text search template", named("pg_ts_template", "o", "tmplnamespace", "tmplname", "pg_ts_template")),
+        ("conversion", named("pg_conversion", "o", "connamespace", "conname", "pg_conversion")),
+        (
+            "cast",
+            format!(
+                "SELECT c.castsource::regtype::text || ' -> ' || c.casttarget::regtype::text AS name FROM pg_cast c
+                  WHERE c.oid >= 16384 AND {}
+                    AND EXISTS (SELECT 1 FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+                                 WHERE t.oid IN (c.castsource, c.casttarget) AND n.nspname::text = ANY($1))
+                  ORDER BY 1",
+                not_ext("pg_cast", "c.oid")
+            ),
+        ),
+    ];
+    for (kind, sql) in &kinds {
+        if let Some(r) = cx.rows(sql)?.first() {
+            return Err(unsupported(
+                format!("{kind} {}", r.col::<String>("name")?),
+                format!("{kind}s are not supported"),
+            ));
+        }
+    }
+    // Something a pulled object uses lives in a schema that is not pulled: the baseline would not apply on its own.
+    let rows = cx.rows(
+        "WITH owners AS (
+           SELECT 'pg_class'::regclass AS cls, c.oid AS id, c.relnamespace AS ns FROM pg_class c
+           UNION ALL SELECT 'pg_attrdef'::regclass, a.oid, c.relnamespace FROM pg_attrdef a JOIN pg_class c ON c.oid = a.adrelid
+           UNION ALL SELECT 'pg_constraint'::regclass, co.oid, coalesce(c.relnamespace, t.typnamespace) FROM pg_constraint co
+                       LEFT JOIN pg_class c ON c.oid = co.conrelid LEFT JOIN pg_type t ON t.oid = co.contypid
+           UNION ALL SELECT 'pg_rewrite'::regclass, r.oid, c.relnamespace FROM pg_rewrite r JOIN pg_class c ON c.oid = r.ev_class
+           UNION ALL SELECT 'pg_policy'::regclass, p.oid, c.relnamespace FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid
+           UNION ALL SELECT 'pg_trigger'::regclass, g.oid, c.relnamespace FROM pg_trigger g JOIN pg_class c ON c.oid = g.tgrelid
+           UNION ALL SELECT 'pg_proc'::regclass, p.oid, p.pronamespace FROM pg_proc p
+           UNION ALL SELECT 'pg_type'::regclass, t.oid, t.typnamespace FROM pg_type t WHERE t.typtype = 'd'
+         )
+         SELECT pg_describe_object(d.classid, d.objid, d.objsubid) AS who,
+                pg_describe_object(d.refclassid, d.refobjid, d.refobjsubid) AS what
+           FROM pg_depend d JOIN owners o ON o.cls = d.classid AND o.id = d.objid
+           JOIN pg_namespace own ON own.oid = o.ns
+           JOIN LATERAL (SELECT CASE d.refclassid WHEN 'pg_proc'::regclass THEN (SELECT pronamespace FROM pg_proc WHERE oid = d.refobjid)
+                                                  WHEN 'pg_type'::regclass THEN (SELECT typnamespace FROM pg_type WHERE oid = d.refobjid)
+                                                  ELSE (SELECT relnamespace FROM pg_class WHERE oid = d.refobjid) END AS ns) ref ON true
+           JOIN pg_namespace rn ON rn.oid = ref.ns
+          WHERE d.deptype = 'n' AND d.refclassid IN ('pg_proc'::regclass, 'pg_type'::regclass, 'pg_class'::regclass)
+            AND own.nspname::text = ANY($1) AND rn.nspname::text <> ALL($1)
+            AND rn.nspname NOT IN ('pg_catalog', 'information_schema') AND rn.nspname !~ '^pg_toast'
+            AND NOT EXISTS (SELECT 1 FROM pg_depend x WHERE x.classid = d.refclassid AND x.objid = d.refobjid AND x.deptype = 'e')
+          ORDER BY 1, 2",
+    )?;
+    if let Some(r) = rows.first() {
+        return Err(unsupported(
+            r.col::<String>("who")?,
+            format!(
+                "it uses {}, in a schema that is not pulled",
+                r.col::<String>("what")?
+            ),
         ));
     }
     let rows = cx
@@ -1315,7 +1515,7 @@ fn reject_unsupported(cx: &mut Cx<'_, '_>) -> Result<(), PullError> {
         .map_err(db)?;
     if let Some(r) = rows.first() {
         return Err(unsupported(
-            format!("event trigger {}", r.get::<_, String>("name")),
+            format!("event trigger {}", r.col::<String>("name")?),
             "event triggers are not supported",
         ));
     }

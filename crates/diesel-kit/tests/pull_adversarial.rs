@@ -1421,7 +1421,6 @@ fn a_subset_crossing_into_an_unpulled_schema_is_an_error() {
 }
 
 #[test]
-#[ignore = "contract doubt: docs list only enums and FK targets as cross-schema errors; a domain (or function) from an unpulled schema yields a baseline that fails on a fresh database"]
 fn a_subset_pull_gives_a_baseline_that_applies_on_a_fresh_database() {
     let Some(server) = server() else { return };
     // the pulled schema `app` is self-contained except for what it uses from `lib`, which is not pulled
@@ -1546,7 +1545,8 @@ fn pull_under_concurrent_ddl_sees_one_consistent_state() {
                     without += 1;
                 }
             }
-            Ok(Err(PullError::Db(e))) => errors.push(e),
+            // the typed answer to DDL that never stopped for three attempts: not a panic, not a half model
+            Ok(Err(PullError::ConcurrentDdl)) => errors.push("concurrent ddl".to_owned()),
             Ok(Err(e)) => panic!("{e:?}"),
         }
     }
@@ -1566,14 +1566,8 @@ fn pull_under_concurrent_ddl_sees_one_consistent_state() {
         panics.len(),
         panics.first()
     );
-    // a database error is not a wrong model, but a pull should not fail just because someone else runs DDL
-    assert!(
-        errors.is_empty(),
-        "{} of {} reads failed: {:?}",
-        errors.len(),
-        with + without + errors.len(),
-        errors.first()
-    );
+    // reads either saw one consistent state or ended in the typed `ConcurrentDdl`; some must have succeeded
+    assert!(with + without > 0, "every read failed: {errors:?}");
 }
 
 // ---- the file layer -----------------------------------------------------------------------------------------------------

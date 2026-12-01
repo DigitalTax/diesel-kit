@@ -79,6 +79,9 @@ pub enum PullError {
     SchemaFileExists(PathBuf),
     /// The migrations folder is not empty: pull starts a project, it does not join one.
     HasHistory(PathBuf),
+    /// The catalog changed while it was being read (DDL running at the same time) and three attempts did not
+    /// find a quiet moment. Rerun when no DDL is running.
+    ConcurrentDdl,
     /// A file or folder operation failed.
     Io(String),
 }
@@ -106,6 +109,10 @@ impl fmt::Display for PullError {
                 f,
                 "{} is not empty: pull starts a project with no migrations",
                 p.display()
+            ),
+            Self::ConcurrentDdl => write!(
+                f,
+                "the catalog changed while it was being read (DDL is running); rerun when no DDL is running"
             ),
             Self::Io(m) => write!(f, "I/O error: {m}"),
         }
