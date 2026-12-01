@@ -321,3 +321,47 @@ fn lint_migrations_orders_numerically_and_names_the_file() {
     ));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn no_transaction_directive_is_valid_only_as_the_first_non_blank_line() {
+    for ok in [
+        "-- diesel-kit: no-transaction\nCREATE INDEX CONCURRENTLY i ON t (a);",
+        "\n\n  -- DIESEL-KIT : No-Transaction  \nSELECT 1;",
+        "\u{feff}-- diesel-kit: no-transaction\nSELECT 1;",
+    ] {
+        assert!(lint_sql(ok).unwrap().unacknowledged.is_empty(), "{ok}");
+    }
+    for bad in [
+        "SELECT 1;\n-- diesel-kit: no-transaction\nSELECT 2;",
+        "-- some note\n-- diesel-kit: no-transaction\nSELECT 1;",
+        "/* x */ -- diesel-kit: no-transaction\nSELECT 1;",
+    ] {
+        assert!(
+            matches!(lint_sql(bad), Err(LintError::BadComment { .. })),
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        lint_sql("-- diesel-kit: no-transaction\n-- diesel-kit: no-transaction\nSELECT 1;"),
+        Err(LintError::BadComment { line: 2 })
+    );
+    assert_eq!(
+        lint_sql("-- diesel-kit: no-transactions\nSELECT 1;"),
+        Err(LintError::BadComment { line: 1 })
+    );
+}
+
+#[test]
+fn e_strings_end_at_the_real_quote_so_semicolons_and_comments_inside_stay_inside() {
+    // `\'` does not close an E string: the `-- diesel-kit: bogus` below is string data, not a (bad) comment
+    for sql in [
+        "SELECT E'it\\'s; DROP TABLE t; -- diesel-kit: bogus';",
+        "SELECT e'a\\\\'; SELECT 1;",
+    ] {
+        assert!(lint_sql(sql).is_ok(), "{sql}");
+    }
+    // `\\` is a backslash, so the quote after it closes the string and the DROP is a real statement
+    assert_eq!(rules("SELECT E'a\\\\'; DROP TABLE t;"), ["ban-drop-table"]);
+    // plain and U& strings have no backslash escapes
+    assert_eq!(rules("SELECT U&'a\\'; DROP TABLE t;"), ["ban-drop-table"]);
+}
