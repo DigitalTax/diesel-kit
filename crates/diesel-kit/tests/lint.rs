@@ -1,5 +1,10 @@
 //! One test per rule that triggers it and one that does not, plus the acknowledgement syntax.
-#![allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::assert_is_empty,
+    reason = "tests"
+)]
 
 use diesel_kit::generate;
 use diesel_kit::lint::{LintError, lint_sql};
