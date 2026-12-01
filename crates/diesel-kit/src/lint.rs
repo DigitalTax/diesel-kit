@@ -354,7 +354,14 @@ fn run_squawk(text: String) -> Result<SquawkOutput, LintError> {
 }
 
 /// `(rule id, reason)` of a line comment (`-- ...`); `None` when it is not a `diesel-kit:` directive.
-fn parse_allow(comment: &str, line: usize) -> Result<Option<(&'static str, String)>, LintError> {
+///
+/// `-- diesel-kit: no-transaction` is a valid directive only where `first` is true (the first non-blank line of the
+/// migration); it acknowledges nothing, so it returns `None`.
+fn parse_allow(
+    comment: &str,
+    line: usize,
+    first: bool,
+) -> Result<Option<(&'static str, String)>, LintError> {
     let body = comment.strip_prefix("--").unwrap_or(comment).trim_start();
     let Some((name, rest)) = body.split_at_checked(PREFIX.len()) else {
         return Ok(None);
@@ -376,6 +383,9 @@ fn parse_allow(comment: &str, line: usize) -> Result<Option<(&'static str, Strin
         }
         None => return Ok(None),
     };
+    if rest.trim_end().eq_ignore_ascii_case(NO_TRANSACTION) {
+        return if first { Ok(None) } else { Err(bad) };
+    }
     let Some((word, rest)) = rest.split_at_checked(5) else {
         return Err(bad);
     };
@@ -395,6 +405,41 @@ fn parse_allow(comment: &str, line: usize) -> Result<Option<(&'static str, Strin
             rule: id.to_owned(),
         })?;
     Ok(Some((rule, reason.trim().to_owned())))
+}
+
+/// The directive that opts a migration out of its transaction (see `docs/migrate.md`).
+const NO_TRANSACTION: &str = "no-transaction";
+
+/// Whether the first non-blank line of `sql` is the `-- diesel-kit: no-transaction` directive.
+pub(crate) fn has_no_transaction(sql: &str) -> bool {
+    let sql = sql.strip_prefix('\u{feff}').unwrap_or(sql);
+    sql.lines()
+        .find(|l| !l.trim().is_empty())
+        .and_then(|l| l.trim().strip_prefix("--"))
+        .and_then(|b| b.trim_start().split_once(':'))
+        .is_some_and(|(n, r)| {
+            n.trim_end().eq_ignore_ascii_case(PREFIX)
+                && r.trim().eq_ignore_ascii_case(NO_TRANSACTION)
+        })
+}
+
+/// The statements of `sql`, split at top-level `;` with the lexer (strings, dollar quotes and comments never split).
+pub(crate) fn split_statements(sql: &str) -> Vec<String> {
+    let mut toks = Vec::new();
+    let mut at = 0;
+    for t in tokenize(sql) {
+        let end = at + t.len as usize;
+        toks.push(Tok {
+            kind: t.kind,
+            start: at,
+            text: &sql[at..end],
+        });
+        at = end;
+    }
+    statements(&toks)
+        .iter()
+        .map(|s| sql[s.start..s.end].to_owned())
+        .collect()
 }
 
 /// Lints the SQL of one migration.
@@ -444,9 +489,10 @@ pub fn lint_sql(sql: &str) -> Result<Report, LintError> {
 
     // real `--` comments only: the lexer knows strings, dollar quotes and block comments
     let mut allows: BTreeMap<usize, (&str, String)> = BTreeMap::new();
+    let first_tok = toks.iter().position(|t| t.kind != TokenKind::Whitespace);
     for (i, t) in toks.iter().enumerate() {
         if t.kind == TokenKind::LineComment
-            && let Some(a) = parse_allow(t.text, line_of(t.start) + 1)?
+            && let Some(a) = parse_allow(t.text, line_of(t.start) + 1, first_tok == Some(i))?
         {
             allows.insert(i, a);
         }
@@ -610,7 +656,24 @@ pub struct MigrationReport {
 /// # Errors
 /// An unreadable folder or file, or a migration with a malformed `allow` comment ([`LintError::InFile`] names it).
 pub fn lint_migrations(dir: impl AsRef<Path>) -> Result<Vec<MigrationReport>, LintError> {
-    let dir = dir.as_ref();
+    let io = |p: &Path, e: &std::io::Error| LintError::Io(format!("{}: {e}", p.display()));
+    list_migrations(dir.as_ref())?
+        .into_iter()
+        .map(|(_, file)| {
+            let sql = std::fs::read_to_string(&file).map_err(|e| io(&file, &e))?;
+            match lint_sql(&sql) {
+                Ok(report) => Ok(MigrationReport { file, report }),
+                Err(error) => Err(LintError::InFile {
+                    file,
+                    error: Box::new(error),
+                }),
+            }
+        })
+        .collect()
+}
+
+/// `(folder name, migration.sql)` of every `<dir>/<NNNN>_<name>/migration.sql`, in numeric folder order.
+pub(crate) fn list_migrations(dir: &Path) -> Result<Vec<(String, PathBuf)>, LintError> {
     let io = |p: &Path, e: &std::io::Error| LintError::Io(format!("{}: {e}", p.display()));
     let mut files = Vec::new();
     for entry in std::fs::read_dir(dir).map_err(|e| io(dir, &e))? {
@@ -630,17 +693,8 @@ pub fn lint_migrations(dir: impl AsRef<Path>) -> Result<Vec<MigrationReport>, Li
         }
     }
     files.sort();
-    files
+    Ok(files
         .into_iter()
-        .map(|(_, file)| {
-            let sql = std::fs::read_to_string(&file).map_err(|e| io(&file, &e))?;
-            match lint_sql(&sql) {
-                Ok(report) => Ok(MigrationReport { file, report }),
-                Err(error) => Err(LintError::InFile {
-                    file,
-                    error: Box::new(error),
-                }),
-            }
-        })
-        .collect()
+        .map(|((_, _, name), file)| (name, file))
+        .collect())
 }

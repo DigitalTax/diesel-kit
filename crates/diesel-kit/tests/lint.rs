@@ -321,3 +321,32 @@ fn lint_migrations_orders_numerically_and_names_the_file() {
     ));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn no_transaction_directive_is_valid_only_as_the_first_non_blank_line() {
+    for ok in [
+        "-- diesel-kit: no-transaction\nCREATE INDEX CONCURRENTLY i ON t (a);",
+        "\n\n  -- DIESEL-KIT : No-Transaction  \nSELECT 1;",
+        "\u{feff}-- diesel-kit: no-transaction\nSELECT 1;",
+    ] {
+        assert!(lint_sql(ok).unwrap().unacknowledged.is_empty(), "{ok}");
+    }
+    for bad in [
+        "SELECT 1;\n-- diesel-kit: no-transaction\nSELECT 2;",
+        "-- some note\n-- diesel-kit: no-transaction\nSELECT 1;",
+        "/* x */ -- diesel-kit: no-transaction\nSELECT 1;",
+    ] {
+        assert!(
+            matches!(lint_sql(bad), Err(LintError::BadComment { .. })),
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        lint_sql("-- diesel-kit: no-transaction\n-- diesel-kit: no-transaction\nSELECT 1;"),
+        Err(LintError::BadComment { line: 2 })
+    );
+    assert_eq!(
+        lint_sql("-- diesel-kit: no-transactions\nSELECT 1;"),
+        Err(LintError::BadComment { line: 1 })
+    );
+}

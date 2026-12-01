@@ -1,0 +1,58 @@
+# Applying migrations
+
+`migrate::migrate(&mut postgres::Client, dir, &Options) -> Result<Report, MigrateError>` applies every pending
+`<NNNN>_<slug>/migration.sql` of `dir`; `migrate::status(..)` only reads and returns `Status { applied, pending }`.
+The library never prints (the CLI is #13). The client is the sync [`postgres`](https://crates.io/crates/postgres) crate,
+without TLS: the caller builds the connection.
+
+## Migrations table
+
+Created `IF NOT EXISTS` by `migrate` (under the lock), never by `status`:
+
+```sql
+CREATE TABLE diesel_kit.migrations (
+    name        text PRIMARY KEY,                       -- folder name, <NNNN>_<slug>
+    sha256      text NOT NULL,                          -- lowercase hex of the bytes of migration.sql
+    applied_at  timestamptz NOT NULL DEFAULT now(),
+    duration_ms bigint NOT NULL
+);
+```
+
+## Pending
+
+A migration is pending when its **name is not in the table**, never by timestamp or number. An older migration merged
+from a branch after newer ones were applied is applied on the next run, in folder (numeric) order.
+
+## Hash check
+
+Before anything runs, every applied migration is checked against its folder: a different sha256 is
+`MigrateError::Edited { name }`, a folder that is gone is `MigrateError::Missing { name }`. Nothing is applied after
+either error. To change an applied migration, add a new one.
+
+## Lock
+
+Session advisory lock `pg_advisory_lock(0x6469657365_6c6b74)` (`migrate::LOCK_KEY`, the bytes of `dieselkt`), taken
+before the table is read and released at the end, also on error. A second runner waits (the session `lock_timeout`
+is set to 0 while it waits), then finds nothing pending.
+
+## Transactions
+
+Each migration runs in its own transaction, with `SET LOCAL lock_timeout`, and its row is inserted in the same
+transaction: a failure rolls back both. Migrations applied before the failing one stay applied;
+`MigrateError::Db { migration, sqlstate, message }` names the failing one.
+
+### Opt-out: `-- diesel-kit: no-transaction`
+
+For statements PostgreSQL refuses inside a transaction (`CREATE INDEX CONCURRENTLY`), put this comment as the first
+non-blank line of `migration.sql` (anywhere else it is a lint `BadComment`). The statements then run one by one
+(split with the same lexer as the linter, so `;` in strings and `$$` bodies is safe), outside a transaction, with a
+session `lock_timeout` that is restored afterwards. The row is inserted only after all of them succeed. If one fails
+the migration may be partially applied and has no row: `MigrateError::PartiallyApplied` says so. Write these
+migrations to be idempotent (`CREATE INDEX CONCURRENTLY IF NOT EXISTS`) and drop the `INVALID` index a failed
+`CONCURRENTLY` leaves behind before running it again.
+
+## `lock_timeout`
+
+`Options::lock_timeout` (default 5 s, `Duration::ZERO` disables it) applies to every statement of every migration: a
+migration that waits longer for a lock fails with SQLSTATE `55P03` instead of queueing the application's queries
+behind it. The failed migration is rolled back; run again when the lock is free.
