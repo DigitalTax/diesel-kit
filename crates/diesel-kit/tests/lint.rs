@@ -1,0 +1,231 @@
+//! One test per rule that triggers it and one that does not, plus the acknowledgement syntax.
+#![allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
+
+use diesel_kit::generate;
+use diesel_kit::lint::{LintError, lint_sql};
+use diesel_kit::model::{ObjectName, SqlObject, SqlObjectKind};
+
+fn rules(sql: &str) -> Vec<String> {
+    lint_sql(sql)
+        .unwrap()
+        .unacknowledged
+        .into_iter()
+        .map(|f| f.rule)
+        .collect()
+}
+
+#[track_caller]
+fn fires(sql: &str, rule: &str) {
+    assert_eq!(rules(sql), [rule], "{sql}");
+}
+
+#[track_caller]
+fn quiet(sql: &str) {
+    assert_eq!(rules(sql), Vec::<String>::new(), "{sql}");
+}
+
+#[test]
+fn adding_required_field() {
+    fires(
+        "ALTER TABLE t ADD COLUMN c integer NOT NULL;",
+        "adding-required-field",
+    );
+    quiet("ALTER TABLE t ADD COLUMN c integer NOT NULL DEFAULT 0;");
+    quiet("ALTER TABLE t ADD COLUMN c integer;");
+}
+
+#[test]
+fn adding_not_nullable_field() {
+    fires(
+        "ALTER TABLE t ALTER COLUMN c SET NOT NULL;",
+        "adding-not-nullable-field",
+    );
+    quiet("ALTER TABLE t ALTER COLUMN c DROP NOT NULL;");
+}
+
+#[test]
+fn ban_drop_column() {
+    fires("ALTER TABLE t DROP COLUMN c;", "ban-drop-column");
+    quiet("ALTER TABLE t ADD COLUMN c integer;");
+}
+
+#[test]
+fn ban_drop_table() {
+    fires("DROP TABLE t;", "ban-drop-table");
+    quiet("DROP INDEX i;");
+}
+
+#[test]
+fn changing_column_type() {
+    fires(
+        "ALTER TABLE t ALTER COLUMN c SET DATA TYPE bigint;",
+        "changing-column-type",
+    );
+    quiet("ALTER TABLE t ALTER COLUMN c SET DEFAULT 1;");
+}
+
+#[test]
+fn adding_field_with_default() {
+    fires(
+        "ALTER TABLE t ADD COLUMN c double precision DEFAULT random();",
+        "adding-field-with-default",
+    );
+    quiet("ALTER TABLE t ADD COLUMN c integer DEFAULT 1;");
+}
+
+#[test]
+fn require_concurrent_index_creation() {
+    fires(
+        "CREATE INDEX i ON t (c);",
+        "require-concurrent-index-creation",
+    );
+    quiet("CREATE INDEX CONCURRENTLY i ON t (c);");
+    // a table created in the same migration is not an existing table
+    quiet("CREATE TABLE n (c integer);\nCREATE INDEX i ON n (c);");
+}
+
+#[test]
+fn constraint_missing_not_valid() {
+    fires(
+        "ALTER TABLE t ADD CONSTRAINT k CHECK (c > 0);",
+        "constraint-missing-not-valid",
+    );
+    quiet("ALTER TABLE t ADD CONSTRAINT k CHECK (c > 0) NOT VALID;");
+    quiet("CREATE TABLE n (c integer);\nALTER TABLE n ADD CONSTRAINT k CHECK (c > 0);");
+}
+
+#[test]
+fn adding_foreign_key_constraint() {
+    let fk = "ALTER TABLE t ADD CONSTRAINT k FOREIGN KEY (c) REFERENCES u (id)";
+    assert!(rules(&format!("{fk};")).contains(&"adding-foreign-key-constraint".to_owned()));
+    quiet(&format!("{fk} NOT VALID;"));
+}
+
+#[test]
+fn allow_comment_acknowledges_with_a_reason() {
+    let r =
+        lint_sql("-- diesel-kit: allow ban-drop-table -- replaced by u\nDROP TABLE t;").unwrap();
+    assert!(r.unacknowledged.is_empty());
+    assert_eq!(r.acknowledged[0].reason, "replaced by u");
+    assert_eq!(r.acknowledged[0].finding.line, 2);
+}
+
+#[test]
+fn allow_comment_without_reason_is_still_a_finding() {
+    let r = lint_sql("-- diesel-kit: allow ban-drop-table\nDROP TABLE t;").unwrap();
+    assert!(r.acknowledged.is_empty());
+    assert!(r.unacknowledged[0].message.contains("no reason"));
+    quiet_after("-- diesel-kit: allow ban-drop-table --   \nDROP TABLE t;");
+}
+
+fn quiet_after(sql: &str) {
+    assert_eq!(rules(sql), ["ban-drop-table"]);
+}
+
+#[test]
+fn allow_comment_only_covers_the_next_statement_and_its_rule() {
+    // other rule, blank line in between, and a later statement are not covered
+    fires(
+        "-- diesel-kit: allow ban-drop-column -- x\nDROP TABLE t;",
+        "ban-drop-table",
+    );
+    fires(
+        "-- diesel-kit: allow ban-drop-table -- x\n\nDROP TABLE t;",
+        "ban-drop-table",
+    );
+    assert_eq!(
+        rules("-- diesel-kit: allow ban-drop-table -- x\nDROP TABLE a;\nDROP TABLE b;").len(),
+        1
+    );
+}
+
+#[test]
+fn bad_allow_comments_are_errors() {
+    assert_eq!(
+        lint_sql("-- diesel-kit: allow nope -- x\nSELECT 1;"),
+        Err(LintError::UnknownRule {
+            line: 1,
+            rule: "nope".into()
+        })
+    );
+    for bad in [
+        "-- diesel-kit: permit ban-drop-table -- x",
+        "-- diesel-kit: allow",
+        "-- diesel-kit:allowban-drop-table",
+    ] {
+        assert_eq!(
+            lint_sql(&format!("{bad}\nSELECT 1;")),
+            Err(LintError::BadComment { line: 1 }),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn lint_migrations_reads_every_folder_in_order() {
+    let dir = std::env::temp_dir().join(format!("diesel-kit-lint-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for (name, sql) in [("0002_b", "DROP TABLE t;"), ("0001_a", "SELECT 1;")] {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+        std::fs::write(dir.join(name).join("migration.sql"), sql).unwrap();
+    }
+    let reports = diesel_kit::lint::lint_migrations(&dir).unwrap();
+    assert_eq!(reports.len(), 2);
+    assert!(reports[0].report.unacknowledged.is_empty());
+    assert_eq!(reports[1].report.unacknowledged[0].rule, "ban-drop-table");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn plan_reports_the_findings_of_the_migration_it_renders() {
+    use diesel_kit::schema;
+    let a = schema! { table a { id: uuid().primary_key() } };
+    let first = generate::plan(None, &a, None).unwrap().unwrap();
+    assert!(first.lint.unacknowledged.is_empty());
+    let b = schema! { table b { id: uuid().primary_key() } };
+    let drop = generate::plan(Some(&first.snapshot), &b, Some(&mut generate::AlwaysCreate))
+        .unwrap()
+        .unwrap();
+    assert_eq!(drop.lint.unacknowledged[0].rule, "ban-drop-table");
+}
+
+#[test]
+fn squawk_ignore_does_not_acknowledge() {
+    fires(
+        "-- squawk-ignore ban-drop-table\nDROP TABLE t;",
+        "ban-drop-table",
+    );
+    fires(
+        "-- squawk-ignore-file ban-drop-table\nDROP TABLE t;",
+        "ban-drop-table",
+    );
+    fires(
+        "DROP TABLE t; -- squawk-ignore ban-drop-table",
+        "ban-drop-table",
+    );
+}
+
+#[test]
+fn an_unparsable_statement_is_a_finding_and_plan_still_succeeds() {
+    let bad = "CREATE FOO BAR BAZ;";
+    fires(bad, "unparsable-statement");
+    let r = lint_sql(&format!(
+        "-- diesel-kit: allow unparsable-statement -- hand-checked\n{bad}"
+    ))
+    .unwrap();
+    assert!(r.unacknowledged.is_empty());
+    assert_eq!(r.acknowledged[0].finding.rule, "unparsable-statement");
+    // statements around it are still linted
+    assert_eq!(
+        rules(&format!("DROP TABLE t;\n{bad}\nDROP TABLE u;")).len(),
+        3
+    );
+
+    let m = diesel_kit::Model::new().with_object(SqlObject::new(
+        ObjectName::new("public", "x"),
+        SqlObjectKind::Other,
+        bad,
+    ));
+    let mig = generate::plan(None, &m, None).unwrap().unwrap();
+    assert_eq!(mig.lint.unacknowledged[0].rule, "unparsable-statement");
+}

@@ -2,8 +2,8 @@
 
 `diesel_kit::generate` turns "last snapshot -> schema in Rust" into a PostgreSQL migration. Three layers: `diff(old, new,
 resolver) -> Vec<Change>` (pure, deterministic), `render(&[Change]) -> String`, and the thin file layer
-(`plan`, `generate`, `write_migration`, `latest_snapshot`). The CLI (#13) calls `generate`; the safety lint (#6) reads
-the `Change` list or the SQL; `migrate` (#7) reads the folders.
+(`plan`, `generate`, `write_migration`, `latest_snapshot`). The CLI (#13) calls `generate`, which returns `Option<Generated { path, lint }>`: the new folder and the
+dangerous-statement report of its SQL (`docs/lint.md`); `migrate` (#7) reads the folders.
 
 ## Output layout
 

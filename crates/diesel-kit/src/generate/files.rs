@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use super::{GenerateError, Migration, RenameResolver, plan};
+use crate::lint;
 use crate::model::Model;
 use crate::snapshot::{SNAPSHOT_FILE_NAME, Snapshot};
 
@@ -110,6 +111,15 @@ pub fn write_migration(
     Ok(folder)
 }
 
+/// A migration written by [`generate`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Generated {
+    /// The new `<NNNN>_<name>` folder.
+    pub path: PathBuf,
+    /// Dangerous statements in it: show `lint.unacknowledged` as warnings.
+    pub lint: lint::Report,
+}
+
 /// Reads the last snapshot of `dir`, plans the migration to `new` and writes it. `None` when nothing changed.
 ///
 /// # Errors
@@ -119,12 +129,18 @@ pub fn generate(
     name: &str,
     new: &Model,
     resolver: Option<&mut dyn RenameResolver>,
-) -> Result<Option<PathBuf>, GenerateError> {
+) -> Result<Option<Generated>, GenerateError> {
     let dir = dir.as_ref();
     slug(name)?;
     let latest = latest_snapshot(dir)?;
     match plan(latest.as_ref().map(|l| &l.snapshot), new, resolver)? {
-        Some(migration) => write_migration(dir, name, &migration).map(Some),
+        Some(migration) => {
+            let path = write_migration(dir, name, &migration)?;
+            Ok(Some(Generated {
+                path,
+                lint: migration.lint,
+            }))
+        }
         None => Ok(None),
     }
 }

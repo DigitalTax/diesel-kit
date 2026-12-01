@@ -13,6 +13,9 @@ publish.workspace = true
 
 [dependencies]
 diesel-kit-macros = { path = "../diesel-kit-macros", version = "0.0.0" }
+# Pinned: 2.40.1 is the newest squawk release whose MSRV (1.90) matches the workspace.
+squawk-linter = "=2.40.1"
+squawk-syntax = "=2.40.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 serde_path_to_error = "0.1.20"

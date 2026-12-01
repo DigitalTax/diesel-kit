@@ -1736,7 +1736,8 @@ fn files_numbering_layout_and_chain() {
     let m3 = model([id_table("b")]);
     let f1 = generate::generate(&dir, "Initial schema", &m1, None)
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .path;
     assert_eq!(f1, dir.join("0001_initial_schema"));
     assert!(f1.join("migration.sql").is_file() && f1.join("snapshot.json").is_file());
     // nothing changed: no folder, and running it again changes nothing
@@ -1745,7 +1746,8 @@ fn files_numbering_layout_and_chain() {
     assert_eq!(folders(&dir), ["0001_initial_schema"]);
     let f2 = generate::generate(&dir, "add b", &m2, None)
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .path;
     assert_eq!(f2.file_name().unwrap(), "0002_add_b");
     let s1 = Snapshot::read(f1.join("snapshot.json")).unwrap();
     let s2 = Snapshot::read(f2.join("snapshot.json")).unwrap();
@@ -1759,7 +1761,8 @@ fn files_numbering_layout_and_chain() {
     assert_eq!(latest.folder, "0002_add_b");
     let f3 = generate::generate(&dir, "drop a", &m3, None)
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .path;
     assert_eq!(f3.file_name().unwrap(), "0008_drop_a");
     let s3 = Snapshot::read(f3.join("snapshot.json")).unwrap();
     assert_eq!(s3.prev_id.as_deref(), Some(s2.id.as_str()));
@@ -1777,7 +1780,8 @@ fn files_numbering_layout_and_chain() {
         Some(&mut AlwaysCreate),
     )
     .unwrap()
-    .unwrap();
+    .unwrap()
+    .path;
     assert_eq!(f4.file_name().unwrap(), "10000_next");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1885,12 +1889,18 @@ fn files_are_deterministic() {
     };
     let a = temp_dir("det-a");
     let b = temp_dir("det-b");
-    let fa = generate::generate(&a, "x", &m, None).unwrap().unwrap();
-    let fb = generate::generate(&b, "x", &m, None).unwrap().unwrap();
+    let fa = generate::generate(&a, "x", &m, None).unwrap().unwrap().path;
+    let fb = generate::generate(&b, "x", &m, None).unwrap().unwrap().path;
     assert_eq!(read(&fa), read(&fb));
     let m2 = m.clone().with_table(id_table("u"));
-    let fa = generate::generate(&a, "y", &m2, None).unwrap().unwrap();
-    let fb = generate::generate(&b, "y", &m2, None).unwrap().unwrap();
+    let fa = generate::generate(&a, "y", &m2, None)
+        .unwrap()
+        .unwrap()
+        .path;
+    let fb = generate::generate(&b, "y", &m2, None)
+        .unwrap()
+        .unwrap()
+        .path;
     assert_eq!(read(&fa), read(&fb));
     let _ = std::fs::remove_dir_all(&a);
     let _ = std::fs::remove_dir_all(&b);

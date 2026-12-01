@@ -24,6 +24,7 @@ mod render;
 
 use std::fmt;
 
+use crate::lint;
 use crate::model::{
     Check, Column, DefaultValue, Enum, ForeignKey, IdentityKind, Index, Model, ObjectName,
     PrimaryKey, Sequence, SqlObject, SqlType, Table, Unique,
@@ -32,7 +33,7 @@ use crate::snapshot::{Snapshot, SnapshotError};
 use crate::validate::ValidationError;
 
 pub use diff::diff;
-pub use files::{LatestSnapshot, generate, latest_snapshot, write_migration};
+pub use files::{Generated, LatestSnapshot, generate, latest_snapshot, write_migration};
 
 /// One schema change. [`diff`] returns them in the order they must run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -385,6 +386,8 @@ pub enum GenerateError {
     MissingDropSql(ObjectName),
     /// Raw objects depend on each other in a loop.
     DependencyCycle(Vec<ObjectName>),
+    /// The rendered SQL could not be linted ([`crate::lint`]).
+    Lint(lint::LintError),
     /// The migration name has no usable characters.
     BadName(String),
     /// A file or folder operation failed.
@@ -457,6 +460,7 @@ impl fmt::Display for GenerateError {
                     names.join(", ")
                 )
             }
+            Self::Lint(e) => write!(f, "cannot lint the generated SQL: {e}"),
             Self::BadName(n) => write!(
                 f,
                 "`{n}` cannot be turned into a migration name (use letters and digits)"
@@ -498,6 +502,9 @@ pub struct Migration {
     pub snapshot: Snapshot,
     /// The ordered changes.
     pub changes: Vec<Change>,
+    /// Dangerous statements found in `sql` ([`crate::lint`]). `generate` writes the migration anyway and returns it in [`Generated`]: the caller
+    /// shows `lint.unacknowledged` as warnings, and `check` fails on them later.
+    pub lint: lint::Report,
 }
 
 /// Diffs `prev` (or an empty schema) against `new` and plans the next migration; `None` when nothing changes.
@@ -518,9 +525,12 @@ pub fn plan(
         return Ok(None);
     }
     let snapshot = Snapshot::new(new, prev.map(|s| s.id.clone()))?;
+    let sql = render(&changes);
+    let lint = lint::lint_sql(&sql).map_err(GenerateError::Lint)?;
     Ok(Some(Migration {
-        sql: render(&changes),
+        sql,
         snapshot,
         changes,
+        lint,
     }))
 }

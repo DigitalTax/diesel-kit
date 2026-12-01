@@ -81,7 +81,7 @@ See [`generate.md`](generate.md) for how `generate` orders statements, renames a
 
 Dangerous changes (adding `NOT NULL` without a default, drops, type changes that rewrite a table, locking index builds)
 are detected with [`squawk_linter`](https://crates.io/crates/squawk-linter) rules and need an explicit acknowledgement
-in the migration. `migrate` sets `lock_timeout` so a migration waiting for a lock fails instead of queueing the whole
+in the migration (rules and syntax in [`lint.md`](lint.md)). `migrate` sets `lock_timeout` so a migration waiting for a lock fails instead of queueing the whole
 application behind it.
 
 ## Testing
