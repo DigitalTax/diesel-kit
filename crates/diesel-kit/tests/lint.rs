@@ -229,3 +229,90 @@ fn an_unparsable_statement_is_a_finding_and_plan_still_succeeds() {
     let mig = generate::plan(None, &m, None).unwrap().unwrap();
     assert_eq!(mig.lint.unacknowledged[0].rule, "unparsable-statement");
 }
+
+#[test]
+fn the_prefix_is_case_and_space_tolerant_and_lookalikes_are_errors() {
+    for ok in [
+        "-- DIESEL-KIT: ALLOW ban-drop-table -- x",
+        "-- diesel-kit : allow ban-drop-table -- x",
+    ] {
+        let r = lint_sql(&format!("{ok}\nDROP TABLE t;")).unwrap();
+        assert_eq!(r.acknowledged.len(), 1, "{ok}");
+    }
+    assert_eq!(
+        lint_sql("-- diesel-kit allow ban-drop-table -- x\nSELECT 1;"),
+        Err(LintError::BadComment { line: 1 })
+    );
+    assert!(lint_sql("-- diesel-kit migration notes\nSELECT 1;").is_ok());
+}
+
+#[test]
+fn a_bom_is_ignored_and_new_tables_exempt_defaults() {
+    assert!(
+        lint_sql("\u{feff}-- diesel-kit: allow ban-drop-table -- x\nDROP TABLE t;")
+            .unwrap()
+            .unacknowledged
+            .is_empty()
+    );
+    quiet("CREATE TABLE n (c integer);\nALTER TABLE n ADD COLUMN d integer NOT NULL;");
+    fires(
+        "CREATE TABLE a.n (c integer);\nALTER TABLE b.n ADD COLUMN d integer NOT NULL;",
+        "adding-required-field",
+    );
+}
+
+#[test]
+fn statements_over_the_limits_are_unparsable_not_aborts() {
+    let deep = format!(
+        "SELECT {}1{};",
+        "(".repeat(diesel_kit::lint::MAX_NESTING + 1),
+        ")".repeat(diesel_kit::lint::MAX_NESTING + 1)
+    );
+    fires(&deep, "unparsable-statement");
+    let chain = format!("SELECT {};", vec!["1"; 45_000].join(" + "));
+    assert!(lint_sql(&chain).is_ok());
+    let long = format!(
+        "SELECT {};",
+        vec!["1"; diesel_kit::lint::MAX_STATEMENT_TOKENS].join(",")
+    );
+    fires(&long, "unparsable-statement");
+}
+
+#[test]
+fn lint_migrations_orders_numerically_and_names_the_file() {
+    let dir = std::env::temp_dir().join(format!("diesel-kit-lint-order-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for (name, sql) in [
+        ("10_b", "SELECT 1;"),
+        ("9_a", "SELECT 2;"),
+        ("notes", "DROP TABLE x;"),
+        ("x_y", "DROP TABLE x;"),
+    ] {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+        std::fs::write(dir.join(name).join("migration.sql"), sql).unwrap();
+    }
+    let names: Vec<_> = diesel_kit::lint::lint_migrations(&dir)
+        .unwrap()
+        .iter()
+        .map(|m| {
+            m.file
+                .parent()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(names, ["9_a", "10_b"]);
+    std::fs::write(
+        dir.join("10_b/migration.sql"),
+        "-- diesel-kit: allow nope -- x\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        diesel_kit::lint::lint_migrations(&dir),
+        Err(LintError::InFile { .. })
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}

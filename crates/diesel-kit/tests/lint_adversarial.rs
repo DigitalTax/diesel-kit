@@ -726,10 +726,14 @@ fn lint_migrations_order_and_bad_comment_propagation() {
         "0101_bad",
         "-- diesel-kit: allow nope -- x\nSELECT 1;",
     );
-    assert!(matches!(
-        lint_migrations(&dir),
-        Err(LintError::UnknownRule { line: 1, .. })
-    ));
+    // decision: errors from a migration carry its file (`LintError::InFile`)
+    match lint_migrations(&dir) {
+        Err(LintError::InFile { file, error }) => {
+            assert!(file.ends_with("0101_bad/migration.sql"));
+            assert!(matches!(*error, LintError::UnknownRule { line: 1, .. }));
+        }
+        other => panic!("{other:?}"),
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
