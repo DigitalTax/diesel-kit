@@ -11,7 +11,7 @@ owns the schema and its migrations. PostgreSQL first.
 | `migrate` | Applies pending migrations ([`migrate.md`](migrate.md)) with `lock_timeout`, an advisory lock and one transaction per migration. |
 | `push` | Development: applies the schema to a database without writing a migration. |
 | `pull` ([docs/pull.md](pull.md)) | Introspects an existing database and writes the schema in Rust plus a baseline snapshot. |
-| `import-drizzle` | Reads a Drizzle project (`drizzle/` folder, journal, snapshots, `drizzle.__drizzle_migrations`) and continues from it without breaking history. |
+| `import-drizzle` ([docs/import-drizzle.md](import-drizzle.md)) | Replays a Drizzle project's migrations (`drizzle/` folder, journal), checks the database against them and `drizzle.__drizzle_migrations`, and continues from a baseline without breaking history. |
 | `check` ([docs/check.md](check.md)) | CI: schema and migrations agree (replayed in a scratch database), applied files were not edited, no dangerous migration. |
 | `drop` | Removes a migration that was never applied, and its snapshot. |
 | `schema.rs` | Diesel's `schema.rs` is always generated from the schema definition, offline ([`schema-rs.md`](schema-rs.md)). |

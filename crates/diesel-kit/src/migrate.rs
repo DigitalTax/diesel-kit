@@ -203,7 +203,7 @@ impl File {
     }
 }
 
-fn sha256_hex(sql: &str) -> String {
+pub(crate) fn sha256_hex(sql: &str) -> String {
     Sha256::digest(sql.as_bytes())
         .iter()
         .flat_map(|b| [b >> 4, b & 15])

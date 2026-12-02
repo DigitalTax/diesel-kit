@@ -11,8 +11,8 @@ diesel-kit is a community tool by [DigitalTax](https://github.com/DigitalTax); i
 
 ## Commands
 
-`generate` · `migrate` · `status` · `push` · `pull` · `check` · `drop` · `mark-applied` · `schema-rs`
-(`import-drizzle` is coming). The CLI runs inside your project, with the schema compiled in:
+`generate` · `migrate` · `status` · `push` · `pull` · `import-drizzle` · `check` · `drop` · `mark-applied` ·
+`schema-rs`. The CLI runs inside your project, with the schema compiled in:
 
 ```rust
 // src/bin/diesel-kit.rs
@@ -29,7 +29,8 @@ DATABASE_URL=postgres://... cargo run --bin diesel-kit -- migrate
 See [docs/cli.md](docs/cli.md) (commands, `diesel-kit.toml`, exit codes) and [docs/design.md](docs/design.md);
 dangerous-migration rules are in [docs/lint.md](docs/lint.md); applying migrations is in
 [docs/migrate.md](docs/migrate.md); the CI gate is in [docs/check.md](docs/check.md); starting from an existing database
-is in [docs/pull.md](docs/pull.md); syncing a development database is in [docs/push.md](docs/push.md).
+is in [docs/pull.md](docs/pull.md); syncing a development database is in [docs/push.md](docs/push.md); moving from Drizzle is in
+[docs/import-drizzle.md](docs/import-drizzle.md).
 
 ## Defining the schema
 

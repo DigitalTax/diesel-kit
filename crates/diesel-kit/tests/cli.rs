@@ -116,6 +116,7 @@ fn help_lists_every_command_with_examples_and_bad_usage_is_exit_2() {
         "check",
         "drop",
         "mark-applied",
+        "import-drizzle",
     ] {
         assert!(out.contains(cmd), "{cmd} missing from:\n{out}");
     }
@@ -261,6 +262,18 @@ fn database_commands_need_the_url_and_never_print_it() {
     let (code, out, err) = p.run(&people, &["migrate"], false, "");
     assert_eq!(code, EXIT_USAGE, "{err}");
     assert!(!format!("{out}{err}").contains("hunter2"), "{out}{err}");
+}
+
+#[test]
+fn import_drizzle_without_a_project_is_a_usage_error() {
+    let mut p = Project::new("drizzle_dir = \"nowhere\"\nscratch_url_env = \"SCRATCH\"\n");
+    // the journal is read before any connection; no DATABASE_URL: warned, nothing checked or recorded
+    p.env
+        .insert("SCRATCH".into(), "host=127.0.0.1 port=1".into());
+    let (code, _, err) = p.run(&Model::new, &["import-drizzle"], false, "");
+    assert_eq!(code, EXIT_USAGE, "{err}");
+    assert!(err.contains("DATABASE_URL is not set"), "{err}");
+    assert!(err.contains("_journal.json"), "{err}");
 }
 
 #[test]

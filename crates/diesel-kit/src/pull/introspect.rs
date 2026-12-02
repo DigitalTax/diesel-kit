@@ -210,10 +210,14 @@ fn selected_schemas(tx: &mut Transaction<'_>, options: &Options) -> Result<Vec<S
             &[],
         )
         .map_err(db)?;
-    let all: Vec<String> = rows
+    let all = rows
         .iter()
         .map(|r| r.col("name"))
-        .collect::<Result<_, _>>()?;
+        .collect::<Result<Vec<String>, _>>()?;
+    let all: Vec<String> = all
+        .into_iter()
+        .filter(|s| !options.exclude.contains(s))
+        .collect();
     if options.schemas.is_empty() {
         return Ok(all);
     }

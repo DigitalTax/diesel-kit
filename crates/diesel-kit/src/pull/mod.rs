@@ -45,6 +45,8 @@ pub struct Options {
     /// `diesel_kit` and does not belong to an extension. A name that is not one of those is
     /// [`PullError::UnknownSchema`].
     pub schemas: Vec<String>,
+    /// Schemas never read (`import_drizzle` leaves out Drizzle's migrations schema).
+    pub(crate) exclude: Vec<String>,
 }
 
 impl Options {
@@ -139,6 +141,56 @@ pub struct Pulled {
     pub baseline: PathBuf,
 }
 
+/// Refuses an existing `schema_file` or a `migrations_dir` with entries: a baseline starts a project.
+pub(crate) fn ensure_fresh(schema_file: &Path, dir: &Path) -> Result<(), PullError> {
+    if schema_file.exists() {
+        return Err(PullError::SchemaFileExists(schema_file.to_owned()));
+    }
+    match std::fs::read_dir(dir) {
+        Ok(mut entries) => {
+            if entries.next().is_some() {
+                return Err(PullError::HasHistory(dir.to_owned()));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io(dir, &e)),
+    }
+}
+
+/// Validates `model`, then writes `schema_file` ([`to_rust`]) and `<dir>/<folder>/` with the snapshot and a
+/// `migration.sql` of `header`, the SQL that creates the schema from empty, and `data` (appended as is). Returns the
+/// folder.
+pub(crate) fn write_baseline(
+    model: &Model,
+    schema_file: &Path,
+    dir: &Path,
+    folder: &str,
+    header: &str,
+    data: &str,
+) -> Result<PathBuf, PullError> {
+    model.validate().map_err(PullError::Invalid)?;
+    // The migration that creates the whole schema from empty, as `generate` would write it.
+    let planned =
+        crate::generate::plan(None, model, None).map_err(|e| PullError::Io(e.to_string()))?;
+    let (snapshot, statements) = match planned {
+        Some(m) => (m.snapshot, m.sql),
+        None => (Snapshot::new(model, None)?, String::new()),
+    };
+    let source = to_rust(model);
+
+    if let Some(parent) = schema_file.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| io(parent, &e))?;
+    }
+    let baseline = dir.join(folder);
+    std::fs::create_dir_all(&baseline).map_err(|e| io(&baseline, &e))?;
+    let sql = baseline.join(crate::generate::MIGRATION_FILE_NAME);
+    std::fs::write(&sql, format!("{header}{statements}{data}")).map_err(|e| io(&sql, &e))?;
+    snapshot.write(baseline.join(SNAPSHOT_FILE_NAME))?;
+    std::fs::write(schema_file, source).map_err(|e| io(schema_file, &e))?;
+    Ok(baseline)
+}
+
 fn io(path: &Path, e: &std::io::Error) -> PullError {
     PullError::Io(format!("{}: {e}", path.display()))
 }
@@ -158,38 +210,16 @@ pub fn pull(
     options: &Options,
 ) -> Result<Pulled, PullError> {
     let (schema_file, dir) = (schema_file.as_ref(), migrations_dir.as_ref());
-    if schema_file.exists() {
-        return Err(PullError::SchemaFileExists(schema_file.to_owned()));
-    }
-    match std::fs::read_dir(dir) {
-        Ok(entries) => {
-            if entries.count() > 0 {
-                return Err(PullError::HasHistory(dir.to_owned()));
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(io(dir, &e)),
-    }
+    ensure_fresh(schema_file, dir)?;
     let model = introspect(client, options)?;
-    model.validate().map_err(PullError::Invalid)?;
-    // The migration that creates the whole schema from empty, as `generate` would write it.
-    let planned =
-        crate::generate::plan(None, &model, None).map_err(|e| PullError::Io(e.to_string()))?;
-    let (snapshot, statements) = match planned {
-        Some(m) => (m.snapshot, m.sql),
-        None => (Snapshot::new(&model, None)?, String::new()),
-    };
-    let source = to_rust(&model);
-
-    if let Some(parent) = schema_file.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|e| io(parent, &e))?;
-    }
-    let baseline = dir.join(BASELINE_FOLDER);
-    std::fs::create_dir_all(&baseline).map_err(|e| io(&baseline, &e))?;
-    let sql = baseline.join(crate::generate::MIGRATION_FILE_NAME);
-    std::fs::write(&sql, format!("{BASELINE_HEADER}{statements}")).map_err(|e| io(&sql, &e))?;
-    snapshot.write(baseline.join(SNAPSHOT_FILE_NAME))?;
-    std::fs::write(schema_file, source).map_err(|e| io(schema_file, &e))?;
+    let baseline = write_baseline(
+        &model,
+        schema_file,
+        dir,
+        BASELINE_FOLDER,
+        BASELINE_HEADER,
+        "",
+    )?;
     Ok(Pulled {
         model,
         schema_file: schema_file.to_owned(),

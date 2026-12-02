@@ -106,6 +106,7 @@ pub mod catalog;
 pub mod check;
 #[cfg(feature = "cli")]
 pub mod cli;
+pub mod drizzle;
 pub mod generate;
 pub mod lint;
 pub mod migrate;
