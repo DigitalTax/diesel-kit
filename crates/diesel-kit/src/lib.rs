@@ -81,6 +81,7 @@
 //! compile time; its items can come in any order.
 //!
 //! [`pull`] goes the other way: it reads a database into a [`Model`] and writes it as a `schema!` definition.
+//! [`push`] makes a development database match a [`Model`] without writing a migration.
 //!
 //! # Contract
 //!
@@ -103,12 +104,15 @@ extern crate self as diesel_kit;
 
 pub mod catalog;
 pub mod check;
+#[cfg(feature = "cli")]
+pub mod cli;
 pub mod generate;
 pub mod lint;
 pub mod migrate;
 pub mod model;
 mod pgname;
 pub mod pull;
+pub mod push;
 pub mod schema_rs;
 pub mod snapshot;
 mod sqlnorm;

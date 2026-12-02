@@ -1,7 +1,7 @@
 # check
 
 `diesel_kit::check::check(scratch, dir, schema, target, options)` is the CI gate: it runs **every** check and reports
-every failure (a `CheckReport`; empty `failures` = pass). The library never prints; the CLI (#13) prints each failure's
+every failure (a `CheckReport`; empty `failures` = pass). The library never prints; the CLI ([`cli.md`](cli.md)) prints each failure's
 message and exits non-zero when there is any. `CheckError` (exit as a tool error, not a check failure) means a check
 could not run: unreadable folder, invalid schema, scratch server unreachable.
 

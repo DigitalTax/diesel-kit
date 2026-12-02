@@ -9,12 +9,27 @@ for Diesel. PostgreSQL first.
 
 diesel-kit is a community tool by [DigitalTax](https://github.com/DigitalTax); it is not part of the Diesel project.
 
-## Planned commands (0.1)
+## Commands
 
-`generate` · `migrate` · `push` · `pull` · `import-drizzle` · `check` · `drop`, and Diesel's `schema.rs` generated from
-the schema. See [docs/design.md](docs/design.md); dangerous-migration rules are in [docs/lint.md](docs/lint.md); applying
-migrations is in [docs/migrate.md](docs/migrate.md); the CI gate is in [docs/check.md](docs/check.md); starting from an
-existing database is in [docs/pull.md](docs/pull.md).
+`generate` · `migrate` · `status` · `push` · `pull` · `check` · `drop` · `mark-applied` · `schema-rs`
+(`import-drizzle` is coming). The CLI runs inside your project, with the schema compiled in:
+
+```rust
+// src/bin/diesel-kit.rs
+fn main() -> std::process::ExitCode {
+    diesel_kit::cli::run(my_app::schema_def::schema)
+}
+```
+
+```sh
+cargo run --bin diesel-kit -- generate add_invoices   # write the migration and src/schema.rs
+DATABASE_URL=postgres://... cargo run --bin diesel-kit -- migrate
+```
+
+See [docs/cli.md](docs/cli.md) (commands, `diesel-kit.toml`, exit codes) and [docs/design.md](docs/design.md);
+dangerous-migration rules are in [docs/lint.md](docs/lint.md); applying migrations is in
+[docs/migrate.md](docs/migrate.md); the CI gate is in [docs/check.md](docs/check.md); starting from an existing database
+is in [docs/pull.md](docs/pull.md); syncing a development database is in [docs/push.md](docs/push.md).
 
 ## Defining the schema
 

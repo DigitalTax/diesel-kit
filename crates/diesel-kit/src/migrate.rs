@@ -303,10 +303,10 @@ pub fn migrate(
 }
 
 /// Runs `f` holding the advisory lock, then releases it and restores the caller's session, also on error.
-fn with_lock<T>(
+pub(crate) fn with_lock<T, E: From<MigrateError>>(
     client: &mut Client,
-    f: impl FnOnce(&mut Client, &Session) -> Result<T, MigrateError>,
-) -> Result<T, MigrateError> {
+    f: impl FnOnce(&mut Client, &Session) -> Result<T, E>,
+) -> Result<T, E> {
     let session = session_settings(client)?;
     // Waiting for the other runner must not be cut short by a session `lock_timeout`.
     client
@@ -431,7 +431,7 @@ fn record(client: &mut Client, files: &[File], name: &str) -> Result<(), Migrate
     Ok(())
 }
 
-type Session = Vec<(String, String)>;
+pub(crate) type Session = Vec<(String, String)>;
 
 fn session_settings(client: &mut Client) -> Result<Session, MigrateError> {
     let rows = client
@@ -507,7 +507,7 @@ const INSERT: &str =
     "INSERT INTO diesel_kit.migrations (name, sha256, duration_ms) VALUES ($1, $2, $3)";
 
 /// `lock_timeout` in ms: only zero disables it, anything smaller than 1 ms rounds up, the maximum is PostgreSQL's.
-fn lock_timeout_ms(d: Duration) -> u128 {
+pub(crate) fn lock_timeout_ms(d: Duration) -> u128 {
     if d.is_zero() {
         0
     } else {

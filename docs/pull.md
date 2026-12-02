@@ -114,7 +114,7 @@ diesel_kit::migrate::mark_applied(&mut client, "migrations", "0000_pull")?;
 ```
 
 `mark_applied` does **not** verify that the database matches the baseline: compare it yourself (`check` with a
-`target`, or a catalog diff) before relying on it. See [`migrate.md`](migrate.md). The CLI (#13) will expose it.
+`target`, or a catalog diff) before relying on it. See [`migrate.md`](migrate.md). The CLI exposes it as `diesel-kit mark-applied 0000_pull` ([`cli.md`](cli.md)).
 
 ## Round trip
 
