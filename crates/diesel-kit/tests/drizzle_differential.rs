@@ -1348,10 +1348,7 @@ fn diesel_kit_and_drizzle_kit_build_the_same_database() {
             "unknown change kind {k}: add it to KINDS and to the walk"
         );
     }
-    let missing: Vec<_> = KINDS
-        .iter()
-        .filter(|k| !seen.contains_key(**k))
-        .collect();
+    let missing: Vec<_> = KINDS.iter().filter(|k| !seen.contains_key(**k)).collect();
     eprintln!("change kinds seen: {seen:?}");
     assert!(
         missing.is_empty(),
