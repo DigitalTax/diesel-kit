@@ -1787,6 +1787,50 @@ fn files_numbering_layout_and_chain() {
 }
 
 #[test]
+fn drop_restores_the_previous_snapshot_and_its_number() {
+    use diesel_kit::migrate::{MigrateError, drop_migration};
+    let dir = temp_dir("drop");
+    let m1 = model([id_table("a")]);
+    let m2 = model([id_table("a"), id_table("b")]);
+    generate::generate(&dir, "one", &m1, None).unwrap().unwrap();
+    generate::generate(&dir, "two", &m2, None).unwrap().unwrap();
+    // only the newest one, and only an existing folder (no path tricks)
+    assert!(matches!(
+        drop_migration(&dir, "0001_one", None),
+        Err(MigrateError::NotLatest { latest, .. }) if latest == "0002_two"
+    ));
+    for bad in ["0003_three", "../0002_two", "0002_two/", ""] {
+        let r = drop_migration(&dir, bad, None);
+        assert!(
+            matches!(r, Err(MigrateError::NotFound { .. })),
+            "{bad}: {r:?}"
+        );
+    }
+    assert_eq!(folders(&dir), ["0001_one", "0002_two"]);
+    drop_migration(&dir, "0002_two", None).unwrap();
+    assert_eq!(folders(&dir), ["0001_one"]);
+    assert_eq!(
+        generate::latest_snapshot(&dir).unwrap().unwrap().folder,
+        "0001_one"
+    );
+    // the next generate plans from 0001 again and takes the freed number
+    let f = generate::generate(&dir, "two again", &m2, None)
+        .unwrap()
+        .unwrap()
+        .path;
+    assert_eq!(f.file_name().unwrap(), "0002_two_again");
+    // a hand-written newest migration without a snapshot can be dropped too
+    std::fs::create_dir_all(dir.join("0003_hand")).unwrap();
+    std::fs::write(dir.join("0003_hand/migration.sql"), "SELECT 1;").unwrap();
+    drop_migration(&dir, "0003_hand", None).unwrap();
+    assert_eq!(
+        generate::latest_snapshot(&dir).unwrap().unwrap().folder,
+        "0002_two_again"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn files_never_overwrite() {
     let dir = temp_dir("overwrite");
     let m1 = model([id_table("a")]);
