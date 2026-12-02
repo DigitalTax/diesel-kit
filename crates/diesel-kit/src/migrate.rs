@@ -89,12 +89,12 @@ pub enum MigrateError {
         /// 1-based line of the statement.
         line: usize,
     },
-    /// [`mark_applied`] was asked for a migration that is already recorded.
+    /// [`mark_applied`] or [`drop_migration`] was asked for a migration that is already recorded.
     AlreadyApplied {
         /// The migration.
         name: String,
     },
-    /// [`mark_applied`] was asked for a migration that has no folder with a `migration.sql`.
+    /// [`mark_applied`] or [`drop_migration`] was asked for a migration that has no folder with a `migration.sql`.
     NotFound {
         /// The migration.
         name: String,
@@ -105,6 +105,13 @@ pub enum MigrateError {
         name: String,
         /// The earlier migrations that are not recorded, in folder order.
         unapplied: Vec<String>,
+    },
+    /// [`drop_migration`] was asked for a migration that is not the newest one.
+    NotLatest {
+        /// The migration.
+        name: String,
+        /// The newest migration, the only one that can be dropped.
+        latest: String,
     },
     /// A `no-transaction` migration failed midway: some of its statements may have run and it has no row.
     /// It must be idempotent so that running it again finishes the job.
@@ -145,6 +152,10 @@ impl fmt::Display for MigrateError {
                 f,
                 "cannot record {name}: earlier migrations are not recorded: {}",
                 unapplied.join(", ")
+            ),
+            Self::NotLatest { name, latest } => write!(
+                f,
+                "cannot drop {name}: only the newest migration ({latest}) can be dropped"
             ),
             Self::TransactionControl { name, line } => write!(
                 f,
@@ -286,6 +297,16 @@ pub fn migrate(
     options: &Options,
 ) -> Result<Report, MigrateError> {
     let files = read_files(dir.as_ref())?;
+    with_lock(client, |client, session| {
+        locked(client, &files, options, session)
+    })
+}
+
+/// Runs `f` holding the advisory lock, then releases it and restores the caller's session, also on error.
+fn with_lock<T>(
+    client: &mut Client,
+    f: impl FnOnce(&mut Client, &Session) -> Result<T, MigrateError>,
+) -> Result<T, MigrateError> {
     let session = session_settings(client)?;
     // Waiting for the other runner must not be cut short by a session `lock_timeout`.
     client
@@ -294,7 +315,7 @@ pub fn migrate(
     client
         .execute("SELECT pg_advisory_lock($1)", &[&LOCK_KEY])
         .map_err(|e| db(None, &e))?;
-    let result = locked(client, &files, options, &session);
+    let result = f(client, &session);
     // Best effort: when the connection is gone the lock went with the session.
     let _ = client.execute("SELECT pg_advisory_unlock($1)", &[&LOCK_KEY]);
     let _ = restore(client, &session);
@@ -316,17 +337,64 @@ pub fn mark_applied(
     name: &str,
 ) -> Result<(), MigrateError> {
     let files = read_files(dir.as_ref())?;
-    let session = session_settings(client)?;
-    client
-        .batch_execute("SET lock_timeout = 0")
-        .map_err(|e| db(None, &e))?;
-    client
-        .execute("SELECT pg_advisory_lock($1)", &[&LOCK_KEY])
-        .map_err(|e| db(None, &e))?;
-    let result = record(client, &files, name);
-    let _ = client.execute("SELECT pg_advisory_unlock($1)", &[&LOCK_KEY]);
-    let _ = restore(client, &session);
-    result
+    with_lock(client, |client, _| record(client, &files, name))
+}
+
+/// Deletes the folder of `name` (its `migration.sql`, `snapshot.json` and anything else in it), so that the
+/// previous snapshot is the latest again and the next `generate` reuses its number. Only the newest migration can be
+/// dropped: the ones after it were planned on top of it.
+///
+/// With a `client`, the folder is deleted holding the advisory lock and only if `name` is not in
+/// `diesel_kit.migrations` (a database without the table has nothing applied). Without one, nothing checks that it
+/// was never applied anywhere: pass the database whenever you have it.
+///
+/// # Errors
+/// [`MigrateError::NotFound`] (no such folder), [`MigrateError::NotLatest`], [`MigrateError::AlreadyApplied`],
+/// unreadable folders, database errors. Nothing is deleted on error.
+pub fn drop_migration(
+    dir: impl AsRef<Path>,
+    name: &str,
+    client: Option<&mut Client>,
+) -> Result<(), MigrateError> {
+    let dir = dir.as_ref();
+    let files = read_files(dir)?;
+    match files.last() {
+        _ if !files.iter().any(|f| f.name == name) => {
+            return Err(MigrateError::NotFound {
+                name: name.to_owned(),
+            });
+        }
+        Some(latest) if latest.name != name => {
+            return Err(MigrateError::NotLatest {
+                name: name.to_owned(),
+                latest: latest.name.clone(),
+            });
+        }
+        _ => {}
+    }
+    let remove = || {
+        let folder = dir.join(name);
+        std::fs::remove_dir_all(&folder)
+            .map_err(|e| MigrateError::Io(format!("{}: {e}", folder.display())))
+    };
+    let Some(client) = client else {
+        return remove();
+    };
+    with_lock(client, |client, _| {
+        let exists: bool = client
+            .query_one(
+                "SELECT to_regclass('diesel_kit.migrations') IS NOT NULL",
+                &[],
+            )
+            .map_err(|e| db(None, &e))?
+            .get(0);
+        if exists && applied_rows(client)?.contains_key(name) {
+            return Err(MigrateError::AlreadyApplied {
+                name: name.to_owned(),
+            });
+        }
+        remove()
+    })
 }
 
 fn record(client: &mut Client, files: &[File], name: &str) -> Result<(), MigrateError> {

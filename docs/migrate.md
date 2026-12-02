@@ -38,6 +38,18 @@ duration 0) and runs none of its SQL. It is for a database that already has what
 Errors: `NotFound` (no folder with a `migration.sql`), `AlreadyApplied`, `EarlierUnapplied { unapplied }` (recording it
 would skip older migrations). It does **not** check that the database matches the migration.
 
+## Dropping a migration
+
+`migrate::drop_migration(dir, name, Option<&mut Client>) -> Result<(), MigrateError>` deletes the folder of `name`
+(everything in it), so the previous snapshot is the latest again and the next `generate` plans from it and reuses the
+number. Only the **newest** migration (in folder order) can be dropped: the ones after it were planned on top of it
+(`NotLatest { latest }`). `name` must be a folder name exactly as listed (`NotFound` otherwise, so no path tricks).
+
+With a client it takes the advisory lock, refuses a migration recorded in `diesel_kit.migrations` (`AlreadyApplied`)
+and deletes while holding the lock, so a concurrent `migrate` cannot apply it in between. A database without the table
+has nothing applied; the table is never created. Without a client nothing checks the database: the CLI (#13) passes
+one whenever a database URL is configured. Nothing is deleted on error.
+
 ## Lock
 
 Session advisory lock `pg_advisory_lock(0x6469657365_6c6b74)` (`migrate::LOCK_KEY`, the bytes of `dieselkt`), taken

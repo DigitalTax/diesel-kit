@@ -15,7 +15,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use diesel_kit::migrate::{LOCK_KEY, MigrateError, Options, migrate, status};
+use diesel_kit::migrate::{LOCK_KEY, MigrateError, Options, drop_migration, migrate, status};
 use postgres::{Client, NoTls};
 
 struct Db {
@@ -444,4 +444,73 @@ fn caller_session_settings_survive_a_run() {
     assert_eq!(show(&mut c, "lock_timeout"), "7s");
     assert_eq!(show(&mut c, "statement_timeout"), "0");
     assert_ne!(show(&mut c, "work_mem"), "64MB");
+}
+
+#[test]
+fn drop_refuses_an_applied_migration_and_drops_an_unapplied_one() {
+    let Some(db) = db() else { return };
+    // no table yet: nothing is applied
+    db.write("0001_a", "CREATE TABLE a (n int);");
+    drop_migration(&db.dir, "0001_a", Some(&mut db.client())).unwrap();
+    assert!(!db.dir.join("0001_a").exists());
+    assert!(!db.exists("diesel_kit.migrations"));
+
+    db.write("0001_a", "CREATE TABLE a (n int);");
+    run(&db).unwrap();
+    let r = drop_migration(&db.dir, "0001_a", Some(&mut db.client()));
+    assert!(
+        matches!(r, Err(MigrateError::AlreadyApplied { .. })),
+        "{r:?}"
+    );
+    assert!(db.dir.join("0001_a/migration.sql").is_file());
+
+    db.write("0002_b", "INSERT INTO a VALUES (1);");
+    drop_migration(&db.dir, "0002_b", Some(&mut db.client())).unwrap();
+    assert!(!db.dir.join("0002_b").exists());
+    assert_eq!(run(&db).unwrap(), Vec::<String>::new());
+    assert_eq!(db.applied(), ["0001_a"]);
+}
+
+#[test]
+fn drop_waits_for_a_running_migrate_and_releases_the_lock() {
+    let Some(db) = db() else { return };
+    db.write("0001_a", "CREATE TABLE a (n int);");
+    let mut holder = db.client();
+    holder
+        .execute("SELECT pg_advisory_lock($1)", &[&LOCK_KEY])
+        .unwrap();
+    let dir = db.dir.clone();
+    let url = db.url.clone();
+    let dropper = std::thread::spawn(move || {
+        drop_migration(
+            &dir,
+            "0001_a",
+            Some(&mut Client::connect(&url, NoTls).unwrap()),
+        )
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(db.dir.join("0001_a").exists(), "deleted without the lock");
+    // the holder applies it meanwhile, as a concurrent migrate would
+    holder
+        .batch_execute(
+            "CREATE SCHEMA diesel_kit; CREATE TABLE diesel_kit.migrations (name text PRIMARY KEY, sha256 text NOT NULL, \
+             applied_at timestamptz NOT NULL DEFAULT now(), duration_ms bigint NOT NULL); \
+             INSERT INTO diesel_kit.migrations VALUES ('0001_a', 'x', now(), 0)",
+        )
+        .unwrap();
+    holder
+        .execute("SELECT pg_advisory_unlock($1)", &[&LOCK_KEY])
+        .unwrap();
+    let r = dropper.join().unwrap();
+    assert!(
+        matches!(r, Err(MigrateError::AlreadyApplied { .. })),
+        "{r:?}"
+    );
+    assert!(db.dir.join("0001_a").exists());
+    let held: bool = db
+        .client()
+        .query_one("SELECT pg_try_advisory_lock($1)", &[&LOCK_KEY])
+        .unwrap()
+        .get(0);
+    assert!(held, "lock not released");
 }
