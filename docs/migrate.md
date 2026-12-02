@@ -29,6 +29,15 @@ Before anything runs, every applied migration is checked against its folder: a d
 `MigrateError::Edited { name }`, a folder that is gone is `MigrateError::Missing { name }`. Nothing is applied after
 either error. To change an applied migration, add a new one.
 
+## Recording a migration without running it
+
+`migrate::mark_applied(&mut Client, dir, name) -> Result<(), MigrateError>` inserts the row of `name` (the file's sha256,
+duration 0) and runs none of its SQL. It is for a database that already has what the migration creates: the baseline
+`0000_pull` ([`pull.md`](pull.md)) on the database it was pulled from, staging or production. It takes the advisory lock
+(released on every path), creates `diesel_kit.migrations` if missing, and verifies the applied ones like `migrate`.
+Errors: `NotFound` (no folder with a `migration.sql`), `AlreadyApplied`, `EarlierUnapplied { unapplied }` (recording it
+would skip older migrations). It does **not** check that the database matches the migration.
+
 ## Lock
 
 Session advisory lock `pg_advisory_lock(0x6469657365_6c6b74)` (`migrate::LOCK_KEY`, the bytes of `dieselkt`), taken

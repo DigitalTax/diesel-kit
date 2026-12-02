@@ -90,7 +90,8 @@ impl Arg {
 
 impl Parse for Arg {
     fn parse(input: ParseStream) -> syn::Result<Self> {
-        if input.peek(LitStr) {
+        // `"a b".desc()` and `"my schema"."t"` are names with a tail: a chain, not a string.
+        if input.peek(LitStr) && !input.peek2(Token![.]) {
             return Ok(Self::Str(input.parse()?));
         }
         if input.peek(LitBool) {
@@ -165,7 +166,8 @@ impl Parse for Chain {
     fn parse(input: ParseStream) -> syn::Result<Self> {
         let mut segs = Vec::new();
         loop {
-            let name = Name::parse_ident(input)?;
+            // A string names what an identifier cannot (`"my schema"."Odd Type"()`).
+            let name = Name::parse(input)?;
             let args = if input.peek(syn::token::Paren) {
                 let content;
                 let paren = parenthesized!(content in input);
@@ -306,7 +308,7 @@ impl Parse for Item {
         let keyword = Ident::parse_any(input)?;
         match keyword.to_string().as_str() {
             "schema" => {
-                let name = Name::parse_ident(input)?;
+                let name = Name::parse(input)?;
                 input.parse::<Token![;]>()?;
                 Ok(Self::Schema(name))
             }
