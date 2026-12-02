@@ -256,7 +256,7 @@ dependencies = [
 
 [[package]]
 name = "diesel-kit"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "clap",
  "diesel-kit-macros",
@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "diesel-kit-macros"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "proc-macro2",
  "quote",

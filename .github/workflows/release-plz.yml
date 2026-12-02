@@ -13,10 +13,35 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Opens or updates the release PR (versions + CHANGELOG from Conventional Commits). With the default GITHUB_TOKEN the
-  # PR does not trigger CI; set RELEASE_PLZ_TOKEN (GitHub App / fine-grained token) to get checks on it.
+  # Publishes what a merged release PR (branch `release-plz-*`) bumped, tags `v<version>` and creates the GitHub
+  # release. crates.io trusted publishing: release-plz exchanges the job's OIDC token for a short-lived crates.io
+  # token, so no registry token is stored. The `release` environment only deploys from main.
+  release:
+    if: github.repository == 'DigitalTax/diesel-kit'
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+      pull-requests: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: release-plz/action@v0.5
+        with:
+          command: release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # Opens or updates the release PR (versions + CHANGELOG from Conventional Commits), after a release so it never
+  # proposes a version that is being published. With the default GITHUB_TOKEN the PR does not trigger CI; set
+  # RELEASE_PLZ_TOKEN (GitHub App / fine-grained token) to get checks on it.
   release-pr:
     if: github.repository == 'DigitalTax/diesel-kit'
+    needs: release
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -29,6 +54,3 @@ jobs:
           command: release-pr
         env:
           GITHUB_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN || secrets.GITHUB_TOKEN }}
-
-  # The release job (tag, GitHub release, crates.io with trusted publishing) is added with the first release: crates.io
-  # trusted publishing can only be configured once the crate exists. See the release issue.
