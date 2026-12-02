@@ -46,6 +46,14 @@ jobs:
       - name: Install diesel_cli 2.4
         if: steps.diesel-cli.outputs.cache-hit != 'true'
         run: cargo install diesel_cli --version 2.4.0 --locked --no-default-features --features postgres-bundled --root target/diesel-cli
+      # drizzle-kit side of tests/drizzle_differential.rs (pinned in its package-lock.json).
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/diesel-kit/tests/drizzle/package-lock.json
+      - run: npm ci --ignore-scripts
+        working-directory: crates/diesel-kit/tests/drizzle
       - name: Start PostgreSQL ${{ matrix.pg }}
         run: |
           docker run -d --name dk-pg -e POSTGRES_HOST_AUTH_METHOD=trust -p 127.0.0.1::5432 postgres:${{ matrix.pg }}
