@@ -1,0 +1,9 @@
+{
+  "name": "diesel-kit-drizzle-harness",
+  "private": true,
+  "description": "drizzle-kit side of tests/drizzle_differential.rs",
+  "dependencies": {
+    "drizzle-kit": "0.31.11",
+    "drizzle-orm": "0.45.4"
+  }
+}
