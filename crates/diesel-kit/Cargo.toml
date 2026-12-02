@@ -12,7 +12,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-diesel-kit-macros = { path = "../diesel-kit-macros", version = "0.0.0" }
+diesel-kit-macros = { path = "../diesel-kit-macros", version = "=0.1.0" }
 # Pinned: 2.40.1 is the newest squawk release whose MSRV (1.90) matches the workspace.
 squawk-lexer = "=2.40.1"
 squawk-linter = "=2.40.1"

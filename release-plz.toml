@@ -1,5 +1,18 @@
 [workspace]
 changelog_update = true
-git_release_enable = true
-git_tag_enable = true
+# Publish only when a release PR (a branch starting with `release-plz-`) is merged, not on every commit.
+release_always = false
+# One tag and one GitHub release for the project, from `diesel-kit`; the macros crate is released alongside.
+git_tag_enable = false
+git_release_enable = false
+
+[[package]]
+name = "diesel-kit"
 git_tag_name = "v{{ version }}"
+git_tag_enable = true
+git_release_enable = true
+changelog_path = "CHANGELOG.md"
+
+[[package]]
+name = "diesel-kit-macros"
+changelog_update = false

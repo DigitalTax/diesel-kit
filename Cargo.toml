@@ -3,13 +3,12 @@ resolver = "3"
 members = ["crates/diesel-kit", "crates/diesel-kit-macros"]
 
 [workspace.package]
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/DigitalTax/diesel-kit"
-# Not published until 0.1 is ready (see the 0.1 milestone).
-publish = false
+publish = true
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
