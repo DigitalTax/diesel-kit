@@ -1,7 +1,7 @@
 # push
 
 `diesel_kit::push::push` makes a development database match the schema without writing a migration (like
-`drizzle-kit push`). The library never prints and never asks; the CLI (#13) shows what it returns and confirms.
+`drizzle-kit push`). The library never prints and never asks; the CLI ([`cli.md`](cli.md)) shows what it returns and confirms.
 
 ```rust
 use diesel_kit::push::{self, Options, PushError};

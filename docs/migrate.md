@@ -2,7 +2,7 @@
 
 `migrate::migrate(&mut postgres::Client, dir, &Options) -> Result<Report, MigrateError>` applies every pending
 `<NNNN>_<slug>/migration.sql` of `dir`; `migrate::status(..)` only reads and returns `Status { applied, pending }`.
-The library never prints (the CLI is #13). The client is the sync [`postgres`](https://crates.io/crates/postgres) crate,
+The library never prints (the CLI does: [`cli.md`](cli.md)). The client is the sync [`postgres`](https://crates.io/crates/postgres) crate,
 without TLS: the caller builds the connection.
 
 ## Migrations table
@@ -47,7 +47,7 @@ number. Only the **newest** migration (in folder order) can be dropped: the ones
 
 With a client it takes the advisory lock, refuses a migration recorded in `diesel_kit.migrations` (`AlreadyApplied`)
 and deletes while holding the lock, so a concurrent `migrate` cannot apply it in between. A database without the table
-has nothing applied; the table is never created. Without a client nothing checks the database: the CLI (#13) passes
+has nothing applied; the table is never created. Without a client nothing checks the database: the CLI ([`cli.md`](cli.md)) passes
 one whenever a database URL is configured. Nothing is deleted on error.
 
 ## Lock
