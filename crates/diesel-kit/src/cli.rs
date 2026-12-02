@@ -22,6 +22,7 @@ use serde::Deserialize;
 
 use crate::Model;
 use crate::check;
+use crate::drizzle::{self, ImportError};
 use crate::generate::{
     self, AlwaysCreate, GenerateError, RenameAnswer, RenameRequest, RenameResolver,
 };
@@ -49,6 +50,7 @@ Examples:
   diesel-kit push                      sync a development database, no migration
   diesel-kit check --target            CI gate; also verifies the applied files of $DATABASE_URL
   diesel-kit pull                      start from an existing database
+  diesel-kit import-drizzle            continue a Drizzle project
 
 Configuration: diesel-kit.toml next to Cargo.toml (all keys optional). Exit codes: 0 ok, 1 failed, 2 usage or
 configuration, 3 check failed, 4 a decision is needed (non-interactive or declined).";
@@ -123,6 +125,19 @@ enum Command {
         /// The migration folder name.
         name: String,
     },
+    /// Continue a Drizzle project: replay its migrations, check the database against them, write the schema file and
+    /// a baseline, and record the baseline as applied.
+    #[command(
+        after_help = "Examples:\n  diesel-kit import-drizzle\n  diesel-kit import-drizzle --no-record"
+    )]
+    ImportDrizzle {
+        /// Only these schemas (repeat it); default: every user schema.
+        #[arg(long = "schema")]
+        schemas: Vec<String>,
+        /// Check the database but do not record the baseline as applied.
+        #[arg(long)]
+        no_record: bool,
+    },
 }
 
 /// `diesel-kit.toml`. Every key is optional; relative paths are relative to the file's folder.
@@ -133,6 +148,7 @@ struct Config {
     schema_rs: PathBuf,
     rust_enums: bool,
     schema_file: PathBuf,
+    drizzle_dir: PathBuf,
     database_url_env: String,
     scratch_url_env: Option<String>,
     lock_timeout_ms: u64,
@@ -145,6 +161,7 @@ impl Default for Config {
             schema_rs: "src/schema.rs".into(),
             rust_enums: true,
             schema_file: "src/schema_def.rs".into(),
+            drizzle_dir: "drizzle".into(),
             database_url_env: "DATABASE_URL".into(),
             scratch_url_env: None,
             lock_timeout_ms: 5000,
@@ -607,6 +624,63 @@ impl Ctx<'_> {
                 let mut client = self.connect(db_var)?;
                 migrate::mark_applied(&mut client, &migrations, &name).map_err(failed)?;
                 let _ = writeln!(self.out, "recorded {name} as applied");
+                Ok(EXIT_OK)
+            }
+            Command::ImportDrizzle { schemas, no_record } => {
+                let (scratch, _) = self.scratch(config)?;
+                let mut live = if (self.env)(db_var).is_some() {
+                    Some(self.connect(db_var)?)
+                } else {
+                    let _ = writeln!(
+                        self.err,
+                        "warning: {db_var} is not set: the database is neither checked nor recorded"
+                    );
+                    None
+                };
+                let imported = drizzle::import_drizzle(
+                    base.join(&config.drizzle_dir),
+                    &scratch,
+                    live.as_mut(),
+                    base.join(&config.schema_file),
+                    &migrations,
+                    &drizzle::Options::default()
+                        .schemas(schemas)
+                        .record(!no_record),
+                )
+                .map_err(|e| match e {
+                    ImportError::Pull(
+                        PullError::SchemaFileExists(_) | PullError::HasHistory(_),
+                    )
+                    | ImportError::Journal(_) => Fail(EXIT_USAGE, e.to_string()),
+                    e => failed(e),
+                })?;
+                for tag in &imported.edited {
+                    let _ = writeln!(
+                        self.err,
+                        "warning: Drizzle migration {tag} changed after it was applied (the database still matches)"
+                    );
+                }
+                let _ = writeln!(
+                    self.out,
+                    "replayed {} Drizzle migrations; wrote {} and {}",
+                    imported.migrations.len(),
+                    imported.schema_file.display(),
+                    imported.baseline.display()
+                );
+                if !imported.data_tables.is_empty() {
+                    let _ = writeln!(
+                        self.out,
+                        "the baseline inserts the rows the migrations left in: {}",
+                        imported.data_tables.join(", ")
+                    );
+                }
+                if imported.recorded {
+                    let _ = writeln!(self.out, "recorded {} as applied", drizzle::BASELINE_FOLDER);
+                }
+                let _ = writeln!(
+                    self.out,
+                    "next: add the module to your crate and point src/bin/diesel-kit.rs at its schema()"
+                );
                 Ok(EXIT_OK)
             }
         }

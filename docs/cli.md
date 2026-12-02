@@ -38,6 +38,7 @@ only called by the commands that need it.
 | `check [--target]` | The CI gate ([`check.md`](check.md)); `--target` also verifies the applied files of the database | scratch (+ yes) |
 | `drop <name>` | Removes the newest migration if it was never applied (checked when the database URL is set) | optional |
 | `mark-applied <name>` | Records a migration as applied without running it (a pulled baseline) | yes |
+| `import-drizzle [--schema S]... [--no-record]` | Continues a Drizzle project ([`import-drizzle.md`](import-drizzle.md)): checks the database against its migrations, writes the schema file and the `0000_drizzle` baseline, records it | scratch + optional |
 
 `generate` and `push` ask whether an ambiguous created item is a rename of a dropped one (or pass `--no-renames`, or
 write `renamed_from` in the schema). `push` asks before running statements that lose data (`--yes` skips the question).
@@ -53,7 +54,7 @@ terminal. A decision that would be asked is then an error with exit code 4, and 
 | --- | --- |
 | 0 | Success (including "nothing to do") |
 | 1 | The command failed: database or file error, invalid schema, a migration that did not apply, an applied migration `drop` refused |
-| 2 | Bad arguments or configuration: unknown key, missing database URL variable, `drop` of a migration that is not the newest, `pull` into an existing project |
+| 2 | Bad arguments or configuration: unknown key, missing database URL variable, `drop` of a migration that is not the newest, `pull` or `import-drizzle` into an existing project, an unreadable Drizzle journal |
 | 3 | `check` found failures (printed one per line, with their id) |
 | 4 | A decision is needed: an ambiguous rename, a push that loses data, a push to a database with migrations (`--force`), or the user declined |
 
@@ -66,7 +67,8 @@ Unknown keys are errors.
 migrations = "migrations"          # the migrations folder
 schema_rs = "src/schema.rs"        # Diesel's schema.rs, written by generate and schema-rs
 rust_enums = true                  # a Rust enum per PostgreSQL enum in schema.rs (as diesel print-schema)
-schema_file = "src/schema_def.rs"  # where pull writes the schema
+schema_file = "src/schema_def.rs"  # where pull and import-drizzle write the schema
+drizzle_dir = "drizzle"            # drizzle-kit's out folder, read by import-drizzle
 database_url_env = "DATABASE_URL"  # the variable holding the database URL
 scratch_url_env = "DATABASE_URL"   # a server where check and push may CREATE DATABASE (default: database_url_env)
 lock_timeout_ms = 5000             # lock_timeout of migrate, check's replay and push (0 disables it)
