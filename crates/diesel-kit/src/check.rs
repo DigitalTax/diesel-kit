@@ -222,22 +222,34 @@ fn dberr(e: &postgres::Error) -> CheckError {
 }
 
 /// Scratch databases of one run, dropped (`WITH (FORCE)`) when the guard goes: also on errors and panics.
-struct Scratch {
+pub(crate) struct Scratch {
     admin: Client,
     config: Config,
+    prefix: &'static str,
     names: Vec<String>,
 }
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
 impl Scratch {
+    /// Connects to the server of `config`; databases are named `<prefix>_<pid hex>_<nanoseconds hex>_<n>`.
+    pub(crate) fn new(config: &Config, prefix: &'static str) -> Result<Self, CheckError> {
+        Ok(Self {
+            admin: config.connect(NoTls).map_err(|e| dberr(&e))?,
+            config: config.clone(),
+            prefix,
+            names: Vec::new(),
+        })
+    }
+
     /// Creates a database with a unique name and returns a connection to it.
-    fn create(&mut self) -> Result<Client, CheckError> {
+    pub(crate) fn create(&mut self) -> Result<Client, CheckError> {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let name = format!(
-            "dk_check_{:x}_{:x}_{}",
+            "{}_{:x}_{:x}_{}",
+            self.prefix,
             std::process::id(),
             nanos,
             SEQ.fetch_add(1, Ordering::Relaxed)
@@ -357,12 +369,7 @@ pub fn check(
     }
 
     // 4. replay
-    let admin = scratch.connect(NoTls).map_err(|e| dberr(&e))?;
-    let mut scratch_dbs = Scratch {
-        admin,
-        config: scratch.clone(),
-        names: Vec::new(),
-    };
+    let mut scratch_dbs = Scratch::new(scratch, "dk_check")?;
     let mut replayed = scratch_dbs.create()?;
     match migrate::migrate(&mut replayed, dir, &options.migrate) {
         Ok(_) => {}
