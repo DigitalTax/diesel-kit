@@ -39,7 +39,7 @@ jobs:
           key: pg
       - name: Cache diesel_cli
         id: diesel-cli
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: target/diesel-cli
           key: diesel-cli-2.4.0-${{ runner.os }}
@@ -47,7 +47,7 @@ jobs:
         if: steps.diesel-cli.outputs.cache-hit != 'true'
         run: cargo install diesel_cli --version 2.4.0 --locked --no-default-features --features postgres-bundled --root target/diesel-cli
       # drizzle-kit side of tests/drizzle_differential.rs (pinned in its package-lock.json).
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
